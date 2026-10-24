@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame
 
 from core import control
 from core import flags as flagmod
-from core import ninfer, profiles, router, runtime, scanner, strata
+from core import logview, ninfer, profiles, router, runtime, scanner, strata
 from core.store import Store
 
 MODE_SINGLE = "single"
@@ -24,6 +24,7 @@ PAGE_MODES = (MODE_NINFER, MODE_STRATA)
 RESCAN_INTERVAL_MS = 30_000
 CONSOLE_TAB = 2
 PROCESSES_TAB = 3
+LOG_CHUNKS_KEPT = 20_000   # per console and form; output arrives in chunks of a few lines
 
 SCOPE_MODEL = "model"
 SCOPE_ALL = "all"
@@ -34,7 +35,7 @@ SCOPE_HINT = ("This model: changes are saved as overrides for the selected model
 from .ninfer_page import NInferPage
 from .strata_page import StrataPage
 from .widgets import (ROLE_BADGES, ROLE_KEY, ROLE_SUB, Card, Combo, FlagValues, ModelDelegate,
-                      build_control, run_async, set_plain_text)
+                      build_control, rich_tip, run_async, set_plain_text)
 
 
 class MainWindow(QMainWindow):
@@ -582,11 +583,20 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         self.autoscroll = QCheckBox("Auto-scroll", bar)
         self.autoscroll.setChecked(True)
+        self.readable = QCheckBox("Readable view", bar)
+        self.readable.setChecked(bool(self.store.get("console_readable", True)))
+        self.readable.setToolTip(rich_tip(
+            "On: what loaded, when it is ready, each request's speed, unloads, warnings and errors, one line "
+            "each. Off: the engine's full output. Both are kept, so switching shows the whole log either way. "
+            "NInfer's output is always shown in full.", "Readable view"))
+        self.readable.toggled.connect(self._on_readable_toggled)
         clear = QPushButton("Clear", bar)
-        clear.clicked.connect(lambda: self._active_console().clear())
+        clear.clicked.connect(lambda: self._clear_console(self._active_console()))
         copy_log = QPushButton("Copy log", bar)
+        copy_log.setToolTip("Copies what the console shows (the readable or the full log).")
         copy_log.clicked.connect(lambda: self._copy(self._active_console().toPlainText()))
         row.addWidget(self.autoscroll)
+        row.addWidget(self.readable)
         row.addStretch(1)
         row.addWidget(copy_log)
         row.addWidget(clear)
@@ -594,21 +604,38 @@ class MainWindow(QMainWindow):
 
         # One pane per engine, so two running servers do not interleave into one log.
         self.console_tabs = QTabWidget(page)
-        self.console = self._make_console(page)
-        self.ninfer_console = self._make_console(page)
-        self.strata_console = self._make_console(page)
+        self.console = self._make_console(page, "llama")
+        self.ninfer_console = self._make_console(page, "ninfer")
+        self.strata_console = self._make_console(page, "strata")
         self.console_tabs.addTab(self.console, "llama.cpp")
         self.console_tabs.addTab(self.ninfer_console, "NInfer")
         self.console_tabs.addTab(self.strata_console, "Strata")
         layout.addWidget(self.console_tabs, 1)
         return page
 
-    def _make_console(self, parent) -> QPlainTextEdit:
+    def _make_console(self, parent, engine: str) -> QPlainTextEdit:
         view = QPlainTextEdit(parent)
         view.setObjectName("Console")
         view.setReadOnly(True)
         view.setMaximumBlockCount(6000)
+        # Both forms of the log are kept, so the Readable view switch re-renders without losing lines.
+        view.engine = engine
+        view.summarizer = logview.Summarizer(engine)
+        view.raw_log, view.readable_log = [], []
         return view
+
+    def _clear_console(self, console: QPlainTextEdit) -> None:
+        console.clear()
+        console.summarizer = logview.Summarizer(console.engine)
+        console.raw_log.clear()
+        console.readable_log.clear()
+
+    def _on_readable_toggled(self, on: bool) -> None:
+        self.store.set("console_readable", on)
+        self.store.save()
+        for console in (self.console, self.ninfer_console, self.strata_console):
+            console.setPlainText("".join(console.readable_log if on else console.raw_log))
+            console.verticalScrollBar().setValue(console.verticalScrollBar().maximum())
 
     def _active_console(self) -> QPlainTextEdit:
         return self.console_tabs.currentWidget()
@@ -1309,7 +1336,7 @@ class MainWindow(QMainWindow):
             self.publish_row.hide()
         self._llama_launch_values = dict(self._server_values())
         self._show_console(self.console)
-        self.console.clear()
+        self._clear_console(self.console)
         self.server.start(argv)
         return None
 
@@ -1329,7 +1356,7 @@ class MainWindow(QMainWindow):
         self.ninfer_page.persist()
         self._ninfer_launch = (self.ninfer_page.values.as_dict(), str(self.ninfer_page.artifact()))
         self._show_console(self.ninfer_console)
-        self.ninfer_console.clear()
+        self._clear_console(self.ninfer_console)
         self.ninfer_server.start(argv, health_url=self.ninfer_page.health_url())
         return None
 
@@ -1349,7 +1376,7 @@ class MainWindow(QMainWindow):
                 return f"{path} does not exist."
         self._strata_config = str(self.strata_page.config())
         self._show_console(self.strata_console)
-        self.strata_console.clear()
+        self._clear_console(self.strata_console)
         # server.py resolves its own files from the Strata folder, as the setup's run script does.
         self.strata_server.start(argv, health_url=self.strata_page.health_url(),
                                  cwd=self.strata_page.folder())
@@ -1559,6 +1586,15 @@ class MainWindow(QMainWindow):
         self._append_to(self.console, text)
 
     def _append_to(self, console: QPlainTextEdit, text: str) -> None:
+        readable = console.summarizer.feed(text)
+        for log, part in ((console.raw_log, text), (console.readable_log, readable)):
+            if part:
+                log.append(part)
+                if len(log) > LOG_CHUNKS_KEPT:
+                    del log[:len(log) - LOG_CHUNKS_KEPT]
+        text = readable if self.readable.isChecked() else text
+        if not text:
+            return
         scrollbar = console.verticalScrollBar()
         follow = self.autoscroll.isChecked() and scrollbar.value() >= scrollbar.maximum() - 4
         position = scrollbar.value()

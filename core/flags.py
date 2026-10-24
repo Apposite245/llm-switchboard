@@ -262,11 +262,32 @@ SPECS: list[FlagSpec] = [
              default=UNSET, choices=(UNSET, "auto", "none", "mmap", "mlock", "mmap+mlock", "dio"),
              help="How the model file is read from disk. Affects load time and memory use, never "
                   "the output.\n"
-                  "auto (the default) memory-maps the file. dio reads it straight from the drive, "
-                  "skipping the Windows file cache, which can shorten loads from a fast SSD. Use "
-                  "none when weights sit on the CPU, MoE offload included, so they cannot be "
-                  "evicted and re-read from disk mid-run. mlock and mmap+mlock pin the weights "
-                  "in RAM so Windows cannot swap them out."),
+                  "auto (the default) memory-maps the file. dio and none read it in large "
+                  "blocks, which on Windows is the faster way to load onto a GPU (measured: about "
+                  "5.5 s against 10.6 s for auto with a 22 GB model); on Windows both still go "
+                  "through the file cache. Use none when weights sit on the CPU, MoE offload "
+                  "included, so they cannot be evicted and re-read from disk mid-run. mlock and "
+                  "mmap+mlock pin the weights in RAM so Windows cannot swap them out."),
+    FlagSpec("sleep_idle_seconds", "--sleep-idle-seconds", KIND_INT, "Sleep after idle (s)", "GPU & Memory",
+             minimum=1, maximum=86_400,
+             help="After this many seconds without a request, the server frees the model's GPU memory "
+                  "and sleeps; the next request wakes it. The server process stays running, so a "
+                  "wake skips starting up.\n"
+                  "No effect on the output. Not set by default: the model stays loaded until it is "
+                  "unloaded. How a sleep frees the memory is set by On sleep."),
+    FlagSpec("sleep_park", "--sleep-park", KIND_CHOICE, "On sleep", "GPU & Memory",
+             default=UNSET, choices=(UNSET, "free", "park", "park, keep RAM"),
+             emit_map={"free": [], "park": ["--sleep-park"], "park, keep RAM": ["--sleep-park-keep-ram"]},
+             help="What a sleep does with the weights (needs Sleep after idle). park needs a "
+                  "llama.cpp build with the parking patch: a standard build rejects the flag and "
+                  "the model does not start.\n"
+                  "free (the default) drops them, so a wake loads the files again (about 9 s for "
+                  "a 23 GB model). park copies the weights and the vision projector to locked RAM "
+                  "and back: a wake takes about 1.5 s, and the RAM is locked only while asleep. "
+                  "park, keep RAM also keeps that "
+                  "RAM locked while awake, so going to sleep takes under a second instead of "
+                  "about 4; the RAM (the size of the model on the GPU) stays locked as long as "
+                  "the model is loaded, and ComfyUI cannot use it."),
 
     # ---- Multimodal ---------------------------------------------------------
     FlagSpec("mmproj", "--mmproj", KIND_PATH, "Vision projector (mmproj)", "Multimodal",

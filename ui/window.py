@@ -705,6 +705,14 @@ class MainWindow(QMainWindow):
         self.supported_cache[binary] = result
         self._update_preview()
 
+    def _available_flags(self, probe: bool = False) -> set[str]:
+        """The flags the selected build lists (empty while unknown). `probe`: run its --help now
+        if the background probe has not answered yet - a start must not pass a flag it rejects."""
+        binary = self._current_binary()
+        if probe and binary and binary not in self.supported_cache:
+            self.supported_cache[binary] = flagmod.supported_flags(binary)
+        return self.supported_cache.get(binary, set())
+
     def _add_binary(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select llama-server.exe", "",
                                               "llama-server (llama-server.exe);;Executables (*.exe)")
@@ -1019,7 +1027,7 @@ class MainWindow(QMainWindow):
             return self.strata_page.argv()
         return self._llama_argv()
 
-    def _llama_argv(self) -> list[str]:
+    def _llama_argv(self, probe: bool = False) -> list[str]:
         binary = self._current_binary()
         if not binary:
             return []
@@ -1029,6 +1037,7 @@ class MainWindow(QMainWindow):
         if not quant:
             return []
         values, extra = self._effective()
+        values = flagmod.drop_unsupported_optional(values, self._available_flags(probe))
         return flagmod.build_argv(binary, quant.path, values, extra)
 
     def _server_values(self) -> dict:
@@ -1102,6 +1111,10 @@ class MainWindow(QMainWindow):
         if unsupported:
             names = ", ".join(spec.cli for spec in unsupported[:6])
             problems.append(f"This build does not list: {names}")
+        left_out = flagmod.unsupported(effective, available, optional=True)
+        if left_out:
+            names = ", ".join(spec.label for spec in left_out)
+            problems.append(f"Not passed, this build does not support it: {names}")
 
         if in_router:
             dropped = router.ignored_extra(self._effective()[1])
@@ -1223,7 +1236,7 @@ class MainWindow(QMainWindow):
         if self._llama_mode() != MODE_ROUTER or not self.repos:
             return
         run_async(router.publish, self._on_published, self._on_publish_failed,
-                  self.store, list(self.repos), self._server_values())
+                  self.store, list(self.repos), self._server_values(), set(self._available_flags()))
 
     def _on_publish_failed(self, message: str) -> None:
         self.status_label.setText(f"Could not write models.ini: {message}")
@@ -1324,13 +1337,13 @@ class MainWindow(QMainWindow):
     def _start_llama(self) -> str | None:
         """Start the llama.cpp engine. Returns why it could not rather than showing a dialog,
         because the control API calls this too and must never raise a modal box."""
-        argv = self._llama_argv()
+        argv = self._llama_argv(probe=True)
         if not argv:
             return "Select a model and a llama-server binary first."
         if self._llama_mode() == MODE_ROUTER:
             if not self.repos:
                 return "The library has no models to serve."
-            router.publish(self.store, list(self.repos), self._server_values())
+            router.publish(self.store, list(self.repos), self._server_values(), self._available_flags(probe=True))
             self._applied_sections = router.read_sections()
             self._published_models = sum(len(r.quants) for r in self.repos)
             self.publish_row.hide()

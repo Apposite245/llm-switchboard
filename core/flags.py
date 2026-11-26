@@ -53,6 +53,7 @@ class FlagSpec:
     advanced: bool = False
     quick: bool = False  # also surfaced on the Launch tab
     always: bool = False  # emit even when the value equals the default
+    optional: bool = False  # left out, not passed, when the selected build does not list the flag
 
     def emit(self, value: Any) -> list[str]:
         """Render this flag as argv tokens for a given value ([] = omit)."""
@@ -278,9 +279,10 @@ SPECS: list[FlagSpec] = [
     FlagSpec("sleep_park", "--sleep-park", KIND_CHOICE, "On sleep", "GPU & Memory",
              default=UNSET, choices=(UNSET, "free", "park", "park, keep RAM"),
              emit_map={"free": [], "park": ["--sleep-park"], "park, keep RAM": ["--sleep-park-keep-ram"]},
+             optional=True,
              help="What a sleep does with the weights (needs Sleep after idle). park needs a "
-                  "llama.cpp build with the parking patch: a standard build rejects the flag and "
-                  "the model does not start.\n"
+                  "llama.cpp build with the parking patch; with any other build the setting is left "
+                  "out and a sleep frees the weights as usual.\n"
                   "free (the default) drops them, so a wake loads the files again (about 9 s for "
                   "a 23 GB model). park copies the weights and the vision projector to locked RAM "
                   "and back: a wake takes about 1.5 s, and the RAM is locked only while asleep. "
@@ -578,16 +580,25 @@ def supported_flags(binary: str | Path, timeout: int = 90) -> set[str]:
 
 
 def unsupported(specs_values: dict[str, Any], available: set[str],
-                specs: Sequence[FlagSpec] = SPECS) -> list[FlagSpec]:
-    """Specs that would emit something this build does not understand."""
+                specs: Sequence[FlagSpec] = SPECS, optional: bool = False) -> list[FlagSpec]:
+    """Specs that would emit something this build does not understand: the required ones, or
+    with `optional` the optional ones (which `drop_unsupported_optional` leaves out instead)."""
     if not available:
         return []
     out = []
     for spec in specs:
-        if spec.key not in specs_values:
+        if spec.key not in specs_values or spec.optional != optional:
             continue
         tokens = spec.emit(specs_values[spec.key])
         flags = [t for t in tokens if t.startswith("--")]
         if flags and any(f not in available for f in flags):
             out.append(spec)
     return out
+
+
+def drop_unsupported_optional(values: dict[str, Any], available: set[str],
+                              specs: Sequence[FlagSpec] = SPECS) -> dict[str, Any]:
+    """`values` without the optional settings this build does not list. An unknown build (no
+    probe result) keeps them all."""
+    dropped = {spec.key for spec in unsupported(values, available, specs, optional=True)}
+    return {k: v for k, v in values.items() if k not in dropped} if dropped else values

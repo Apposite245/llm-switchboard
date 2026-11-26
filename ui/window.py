@@ -1384,15 +1384,15 @@ class MainWindow(QMainWindow):
         argv = self.strata_page.argv()
         if not argv:
             return "Select a Strata config first."
-        for path in (Path(argv[0]), strata.server_path(self.strata_page.folder())):
+        folder = self.strata_page.install_dir()
+        for path in (Path(argv[0]), strata.server_path(folder)):
             if not path.is_file():
                 return f"{path} does not exist."
         self._strata_config = str(self.strata_page.config())
         self._show_console(self.strata_console)
         self._clear_console(self.strata_console)
         # server.py resolves its own files from the Strata folder, as the setup's run script does.
-        self.strata_server.start(argv, health_url=self.strata_page.health_url(),
-                                 cwd=self.strata_page.folder())
+        self.strata_server.start(argv, health_url=self.strata_page.health_url(), cwd=folder)
         return None
 
     # ------------------------------------------------------------------ control API

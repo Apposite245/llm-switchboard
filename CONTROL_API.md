@@ -27,7 +27,8 @@ port 8097).
 
 `strata` cannot run beside either of the others: it takes nearly the whole GPU and most of
 system RAM. Starting it while `llama` or `ninfer` runs (or either of them while `strata`
-runs) answers **409** with `"running": [...]`; suspend or stop the other engine first.
+runs) answers **409** with `"running": [...]`; suspend or stop the other engine first, or
+pass `"force": true` to start it anyway (the window's "Start anyway").
 
 ## Freeing the GPU for a ComfyUI generation
 
@@ -129,7 +130,10 @@ Blocks until each engine is ready.
 
 ### `POST /ninfer/start`
 
-Body (optional): `{"artifact": "my_model.ninfer", "wait": true}`
+Body (optional): `{"artifact": "my_model.ninfer", "wait": true, "force": false}`
+
+`force` skips the check against engines that cannot share the GPU (see above); a different
+artifact already running is still a 409.
 
 `artifact` is a file name or full path under the NInfer folder's `models\`. It selects that
 artifact in Switchboard, exactly as picking it from the list would, including its saved
@@ -147,10 +151,14 @@ whatever model Switchboard has selected (single or router).
 
 ### `POST /strata/start`
 
-Body (optional): `{"config": "strata-my-model.json", "wait": true}`
+Body (optional): `{"config": "strata-my-model.json", "wait": true, "force": false}`
 
-`config` is a file name or full path of a `strata-*.json` in the Strata folder (the ones
-Strata's setup writes). Omit it to start whatever is selected on the Strata page. With `wait`
+`config` is a file name or full path of a config on the Strata page: a `strata-*.json` in the
+Strata folder (the ones Strata's setup writes) or one added there with **Add…**. Each config
+runs from the Strata install its `cwd` names, so configs from different Strata builds can sit
+side by side. The page publishes the list in `local-llama.json` under `"strata"`
+(`[{"config": <path>, "name": <model_name>, "vision": <bool>}]`) for tools to offer.
+Omit `config` to start whatever is selected on the Strata page. With `wait`
 it returns once the server is ready, with its `model_id`; Strata's load takes minutes, so the
 readiness timeout is 900 s instead of 300 s.
 

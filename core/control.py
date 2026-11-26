@@ -207,11 +207,12 @@ class Controller:
         return info
 
     def start(self, name: str, artifact: str | None = None, wait: bool = True,
-              timeout: float | None = None) -> dict:
+              timeout: float | None = None, force: bool = False) -> dict:
         with self._lock:
-            return self._start(name, artifact, wait, timeout)
+            return self._start(name, artifact, wait, timeout, force)
 
-    def _start(self, name: str, artifact: str | None, wait: bool, timeout: float | None) -> dict:
+    def _start(self, name: str, artifact: str | None, wait: bool, timeout: float | None,
+               force: bool) -> dict:
         state = self.target.engine_state(name)
         if state in (runtime.STATE_STARTING, runtime.STATE_STOPPING):
             raise ApiError(409, f"{name} is {state}; try again shortly")
@@ -221,7 +222,8 @@ class Controller:
             if artifact and running and not _same_artifact(artifact, running):
                 raise ApiError(409, f"{name} is already serving {running}; stop it first")
             return {"started": False, "already_running": True, **info}
-        running = [n for n in CONFLICTS[name] if self._running(n)]
+        # force is the window's "Start anyway": the caller has decided the engines may share.
+        running = [] if force else [n for n in CONFLICTS[name] if self._running(n)]
         if running:
             raise ApiError(409, f"{' and '.join(running)} running; {name} cannot share the GPU with it. "
                                 f"Stop it first (POST /suspend or /<engine>/stop)", running=running)
@@ -280,7 +282,7 @@ class Controller:
                         # speed. Refuse, and keep the record so the call can be retried.
                         raise ApiError(409, f"not enough free VRAM to resume {name}",
                                        free_mb=free, needed_mb=needed, resumed=resumed)
-                resumed[name] = self._start(name, record.get("artifact"), True, timeout)
+                resumed[name] = self._start(name, record.get("artifact"), True, timeout, False)
                 self.suspended.pop(name)
                 self._log(name, "resumed via control API")
             return {"resumed": resumed, "free_mb": _gpu_free_mb()}
@@ -363,7 +365,8 @@ class _Handler(BaseHTTPRequestHandler):
                 name = path.split("/")[1]
                 # Strata's equivalent of an artifact is the strata-*.json config to run.
                 artifact = {"ninfer": body.get("artifact"), "strata": body.get("config")}.get(name)
-                result = c.start(name, artifact, wait=bool(body.get("wait", True)))
+                result = c.start(name, artifact, wait=bool(body.get("wait", True)),
+                                 force=bool(body.get("force", False)))
             elif method == "POST" and path in ("/ninfer/stop", "/llama/stop", "/strata/stop"):
                 result = c.stop(path.split("/")[1])
             else:

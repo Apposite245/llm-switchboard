@@ -1,5 +1,8 @@
 """Strata engine page: install folder, config picker, port, command preview. Launch only -
-the engine settings live in the config Strata's setup wrote."""
+the engine settings live in the config Strata's setup wrote.
+
+The picker lists the install folder's strata-*.json plus configs added from anywhere else (a
+second Strata build keeps its own beside it). Each runs from the install its `cwd` names."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -20,7 +23,7 @@ PORT_SPEC = flagmod.FlagSpec(
 
 
 class StrataPage(QScrollArea):
-    """Settings persist under store["strata"]: folder, chosen config, port."""
+    """Settings persist under store["strata"]: folder, added configs, chosen config, port."""
 
     changed = Signal()
     copy_requested = Signal(str)
@@ -52,6 +55,12 @@ class StrataPage(QScrollArea):
     def config(self) -> Path | None:
         path = self.config_combo.currentData()
         return Path(path) if path else None
+
+    def install_dir(self) -> str:
+        return strata.install_dir(self.config(), self.folder())
+
+    def _added(self) -> list[str]:
+        return list(self._settings().get("extra_configs") or [])
 
     def port(self) -> int:
         return int(self.values.get("port") or strata.DEFAULT_PORT)
@@ -88,10 +97,19 @@ class StrataPage(QScrollArea):
         self.config_combo.currentIndexChanged.connect(self._on_config_changed)
         rescan = QPushButton("Rescan", config_row)
         rescan.clicked.connect(self.reload_configs)
+        add = QPushButton("Add…", config_row)
+        add.setToolTip("Add a strata-*.json from another folder, e.g. one written by a second Strata build")
+        add.clicked.connect(self._add_config)
+        self.remove_button = QPushButton("Remove", config_row)
+        self.remove_button.setToolTip("Take an added config off the list (the file is not touched)")
+        self.remove_button.clicked.connect(self._remove_config)
         row.addWidget(self.config_combo, 1)
         row.addWidget(rescan)
+        row.addWidget(add)
+        row.addWidget(self.remove_button)
         card.add_row("Config", config_row,
-                     "A strata-<model>.json written by Strata's setup. Its engine settings are used as-is.")
+                     "A strata-<model>.json written by Strata's setup. Its engine settings are used as-is, "
+                     "and it runs from the Strata install its cwd names.")
         card.add_row(PORT_SPEC.label, build_control(PORT_SPEC, self.values, card), PORT_SPEC.help)
         self.summary = QLabel("", card)
         self.summary.setObjectName("Hint")
@@ -142,19 +160,41 @@ class StrataPage(QScrollArea):
         self._save(dir=self.folder_edit.text().strip())
         self.reload_configs()
 
+    def _add_config(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Add a Strata config", self.folder(),
+                                              "Strata configs (strata-*.json);;Basalt configs (basalt_config*.json);;JSON (*.json)")
+        if not path:
+            return
+        path = str(Path(path)).replace("/", "\\")
+        if not any(p.lower() == path.lower() for p in self._added()):
+            self._save(extra_configs=self._added() + [path])
+        self._save(config=path)
+        self.reload_configs()
+
+    def _remove_config(self) -> None:
+        config = self.config()
+        if config:
+            self._save(extra_configs=[p for p in self._added() if p.lower() != str(config).lower()])
+            self.reload_configs()
+
     def reload_configs(self) -> None:
         wanted = self._settings().get("config", "")
         found = strata.configs(self.folder())
+        known = {str(p).lower() for p in found}
+        # An added config that has since been deleted or moved is skipped, not dropped from the
+        # list: it comes back if the file does.
+        found += [Path(p) for p in self._added() if p.lower() not in known and Path(p).is_file()]
         self.config_combo.blockSignals(True)
         self.config_combo.clear()
         for path in found:
-            name = strata.read_config(path).get("model_name") or ""
+            name = strata.model_name(strata.read_config(path))
             self.config_combo.addItem(f"{path.name}  ·  {name}" if name else path.name, str(path))
         if not found:
             self.config_combo.addItem("No strata-*.json configs - run Strata's setup first", "")
         index = self.config_combo.findData(wanted)
         self.config_combo.setCurrentIndex(index if index >= 0 else 0)
         self.config_combo.blockSignals(False)
+        strata.publish_configs(found)
         self._on_config_changed()
 
     def select_config(self, wanted: str) -> bool:
@@ -174,6 +214,8 @@ class StrataPage(QScrollArea):
         config = self.config()
         if config:
             self._save(config=str(config))
+        self.remove_button.setEnabled(bool(config) and any(
+            p.lower() == str(config).lower() for p in self._added()))
         self.update_preview()
         self.changed.emit()
 
@@ -185,7 +227,7 @@ class StrataPage(QScrollArea):
     # ------------------------------------------------------------------ command
     def argv(self) -> list[str]:
         config = self.config()
-        return strata.build_argv(self.folder(), config, self.port()) if config else []
+        return strata.build_argv(self.install_dir(), config, self.port()) if config else []
 
     def health_url(self) -> str:
         return strata.base_url(self.config(), self.port())
@@ -205,15 +247,15 @@ class StrataPage(QScrollArea):
         cfg = strata.read_config(config) if config else {}
         ctx, kv = strata.engine_arg(cfg, "--max-context"), strata.engine_arg(cfg, "--kv")
         bits = [b for b in (
-            cfg.get("model_name"),
+            strata.model_name(cfg),
             f"context {int(ctx):,}" if ctx.isdigit() else "",
             f"KV {kv}" if kv else "",
-            "vision" if cfg.get("vision") else "",
+            "vision" if strata.has_vision(cfg) else "",
         ) if b]
         self.summary.setText("  ·  ".join(bits))
 
         problems = []
-        folder = self.folder()
+        folder = self.install_dir()
         if not folder.strip():
             problems.append("Choose the Strata install folder above.")
         else:

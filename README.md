@@ -12,7 +12,7 @@ It drives three engines:
 |---|---|
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server.exe`) | Serves one GGUF model, or runs the router so every model in the library is available on one port and loads on request. |
 | [NInfer for Windows](https://github.com/natpate/ninfer-windows) (`ninfer-serve.exe`) | Serves one `.ninfer` artifact, with settings saved per artifact. |
-| [Strata](https://github.com/Niko1221/Strata) | Launches Strata's own server with one of the configs its setup wrote. |
+| [Strata](https://github.com/Niko1221/Strata) / [Basalt](https://github.com/jesdga95/basalt) | Launches Strata's server (`strata-*.json`) or Basalt (`bin\basalt.exe serve` for Basalt v2 configs) from each config's own folder. |
 
 You only need the engines you use. llama.cpp alone is enough. The app does not include or
 download any engine; get each one from its own project, linked above and under
@@ -21,18 +21,27 @@ download any engine; get each one from its own project, linked above and under
 ## What it gives you
 
 - **Model library.** Point it at a folder laid out like Hugging Face downloads
-  (`<root>\<owner>\<repo>\*.gguf`). Vision projectors, MTP heads and draft models that sit
-  beside a model are detected and wired up.
-- **Every flag explained.** Each llama-server flag has a control with a hover tooltip that
-  says what it does, what it costs, and what happens if you leave it alone.
+  (`<root>\<owner>\<repo>\*.gguf`). Follows NTFS directory junctions and symlinks (with cycle
+  detection), groups sharded GGUFs cleanly, and detects vision projectors, MTP heads, and draft
+  models sitting beside a model.
+- **Every flag explained, build-aware.** Each llama-server flag has a control with a hover
+  tooltip that says what it does, what it costs, and what happens if you leave it alone. Optional
+  flags the selected build does not support (such as `--sleep-park`) are automatically left out
+  of the command line and `models.ini`.
 - **Global defaults with per-model overrides.** Change a default once and every model follows,
   except where a model deliberately differs.
 - **Router mode.** Writes the `models.ini` preset file for llama.cpp's router and reloads a
-  running router when settings change.
-- **Live command preview**, with warnings for a port in use, flags the selected build does not
-  have, a context above the model's trained size, or a model larger than free VRAM.
-- **Control API** on `127.0.0.1:8090`, so scripts and agents can suspend an engine to free the
-  GPU and resume it afterwards. See [CONTROL_API.md](CONTROL_API.md).
+  running router when settings change. API keys are passed via the `LLAMA_API_KEY` environment
+  variable instead of appearing in process command lines.
+- **Readable console & process monitor.** A toggle on the Console tab condenses `llama.cpp`,
+  `NInfer`, `Strata`, and `Basalt` logs into one line per load, request, sleep/wake, or warning
+  (stripping ANSI escapes while keeping the full raw log). The Processes tab lists and stops
+  running `llama-server`, `ninfer-serve`, `Strata`, and `Basalt` instances across the machine.
+- **Live command preview**, with warnings for a port in use (checking both IPv4 and IPv6
+  loopback), flags the selected build does not have, a context above the model's trained size,
+  or a model larger than free VRAM.
+- **Control API** on `127.0.0.1:8090`, so scripts and agents can start, stop, suspend, and
+  resume engines to free the GPU and restore it afterwards. See [CONTROL_API.md](CONTROL_API.md).
 
 ## Screenshots
 
@@ -88,8 +97,9 @@ The panel on the left walks you through the two things the app needs:
 
 Both can be changed later with **＋** beside *Binary* and with **Folders**.
 
-For NInfer or Strata, switch *Mode* and choose the install folder on that page. Their
-Start buttons appear once a folder is set.
+For NInfer, Strata, or Basalt, switch *Mode* and choose the install folder (or add Basalt /
+external Strata configs with **Add…**) on that page. Their Start buttons appear once a folder
+or config is set.
 
 ## Where settings are kept
 
@@ -109,6 +119,8 @@ which are separate from this one and have their own licenses:
   **[NInfer](https://github.com/Neroued/ninfer)** by Neroued.
 - **[Strata](https://github.com/Niko1221/Strata)** by Niko1221: the Strata engine, its
   installer and its server.
+- **[Basalt](https://github.com/jesdga95/basalt)** by jesdga95: the Blackwell-focused Strata
+  fork launched via `bin\basalt.exe serve`.
 
 The window is built with [PySide6](https://doc.qt.io/qtforpython-6/) (Qt for Python).
 

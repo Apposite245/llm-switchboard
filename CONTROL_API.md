@@ -14,7 +14,7 @@ date.
   `%APPDATA%\llm-switchboard\settings.json`)
 - Localhost only, **no authentication**, JSON in and out.
 - Requests from web pages are refused: any request with an `Origin` header, or with a
-  `Host` other than `127.0.0.1` / `localhost`, answers **403**. Local tools (curl,
+  `Host` other than `127.0.0.1` / `localhost` / `::1`, answers **403**. Local tools (curl,
   PowerShell, Python, an MCP server) send neither and are unaffected.
 - Available whenever Switchboard window is open. If the port is taken (e.g. a second
   Switchboard), that instance runs without the API and says so in its status bar.
@@ -22,8 +22,8 @@ date.
   `[switchboard] suspended via control API (released 18450 MB)`.
 
 Engines are named `ninfer` (port 8082 by default), `llama` (the llama.cpp single server
-or router, port 8080) and `strata` (Strata's engine with one of its `strata-*.json` configs,
-port 8097).
+or router, port 8080) and `strata` (Strata with a `strata-*.json` config, or Basalt with a
+version-2 config listing `"models"`, port 8097 by default).
 
 `strata` cannot run beside either of the others: it takes nearly the whole GPU and most of
 system RAM. Starting it while `llama` or `ninfer` runs (or either of them while `strata`
@@ -108,9 +108,9 @@ Body (all optional):
 
 | field | default | meaning |
 |---|---|---|
-| `vram_wait_s` | `60` | how long to wait for VRAM to free up before giving up |
-| `margin_mb` | `512` | headroom required on top of the recorded footprint |
-| `force` | `false` | start even if VRAM is short (expect the half-speed spill) |
+| `vram_wait_s` | `60` | how long to wait for VRAM to free up before giving up (`0`–`600`) |
+| `margin_mb` | `512` | headroom required on top of the recorded footprint (`0`–`65536`) |
+| `force` | `false` | start even if VRAM is short or another conflicting engine is running (expect the half-speed spill) |
 
 Restarts exactly what `/suspend` stopped, with the same artifact and its saved settings.
 Blocks until each engine is ready.
@@ -154,11 +154,11 @@ whatever model Switchboard has selected (single or router).
 Body (optional): `{"config": "strata-my-model.json", "wait": true, "force": false}`
 
 `config` is a file name or full path of a config on the Strata page: a `strata-*.json` in the
-Strata folder (the ones Strata's setup writes) or one added there with **Add…**. Each config
-runs from the Strata install its `cwd` names, so configs from different Strata builds can sit
-side by side. The page publishes the list in `local-llama.json` under `"strata"`
-(`[{"config": <path>, "name": <model_name>, "vision": <bool>}]`) for tools to offer.
-Omit `config` to start whatever is selected on the Strata page. With `wait`
+Strata folder (the ones Strata's setup writes) or a Strata / Basalt config added there with
+**Add…**. Each Strata config runs from the install its `cwd` names; Basalt v2 configs run from
+the config's own folder via `bin\basalt.exe serve`. The page publishes the list in
+`local-llama.json` under `"strata"` (`[{"config": <path>, "name": <model_name>, "vision": <bool>}]`)
+for tools to offer. Omit `config` to start whatever is selected on the Strata page. With `wait`
 it returns once the server is ready, with its `model_id`; Strata's load takes minutes, so the
 readiness timeout is 900 s instead of 300 s.
 
@@ -173,11 +173,12 @@ Stops the engine and waits until it has exited:
 | code | meaning |
 |---|---|
 | 200 | done |
-| 400 | bad request: malformed JSON, unknown engine, unknown artifact, nothing selected |
+| 400 | bad request: malformed JSON, non-boolean `wait`/`force`, out-of-range `vram_wait_s`/`margin_mb`, unknown engine, unknown artifact, nothing selected |
 | 403 | the request came from a web page (`Origin` header) or used an unexpected `Host` |
 | 404 | no such route |
 | 409 | conflict: engine busy starting or stopping, a different artifact is running, an engine that cannot share the GPU is running, or not enough VRAM to resume |
 | 500 | the engine exited during startup (details in its console tab) |
+| 503 | Switchboard is shutting down |
 | 504 | timed out waiting to stop (30 s) or become ready (300 s; 900 s for Strata) |
 
 Operations that change state run one at a time; concurrent calls queue behind each other

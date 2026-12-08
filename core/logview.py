@@ -29,9 +29,12 @@ _LISTENING = re.compile(r"listening on (?P<url>\S+)")
 # Warnings that repeat on every request or say nothing actionable.
 _QUIET_WARNINGS = ("non-consecutive token position", "security: no API key is set",
                    "security: router mode enabled")
-# Strata's server already writes for people; its engine does not.
-_STRATA_KEEP = re.compile(r"^(\[strata\]|ready:|\s+open http|strata serve: prompt \d+ tokens|"
-                          r"strata serve: decode expert cache hit rate|.*\b(WARNING|ERROR|Error|error:|failed)\b)")
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+# Strata's / Basalt's server already writes for people; its engine does not.
+_STRATA_KEEP = re.compile(r"^(\[strata\]|\[basalt\]|\[server\]|ready:|\s+open http|"
+                          r"(?:\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:strata|basalt) serve: prompt \d+ tokens|"
+                          r"(?:\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:strata|basalt) serve: decode expert cache hit rate|"
+                          r".*\b(WARNING|ERROR|Error|error:|failed)\b)")
 
 
 def _seconds(stamp: str) -> float:
@@ -58,6 +61,7 @@ class Summarizer:
 
     def line(self, raw: str) -> str | None:
         """The readable form of one raw line, or None to hide it."""
+        raw = _ANSI.sub("", raw)
         if not raw.strip():
             return None
         if raw.startswith("[switchboard]"):
@@ -73,8 +77,16 @@ class Summarizer:
         src = _SOURCE.match(rest)
         msg = src["msg"] if src else rest
 
-        if (s := _EXITED.search(msg)) and s["status"] != "0":
-            return f"✖ {s['name']} stopped with status {s['status']}"
+        if s := _EXITED.search(msg):
+            # Prune per-port state for the exited child so long router sessions don't leak memory.
+            exited_ports = [p for p, n in self._names.items() if n == s["name"]]
+            for p in exited_ports:
+                self._names.pop(p, None)
+                self._prompt.pop(p, None)
+                self._draft.pop(p, None)
+            if s["status"] != "0":
+                return f"✖ {s['name']} stopped with status {s['status']}"
+            return f"  {s['name']} unloaded"
         if level == "E":
             return f"✖ {msg}"
         # --sleep-park (llamacpp-park build): the weights wait in RAM while the model sleeps
@@ -100,9 +112,6 @@ class Summarizer:
             return f"▶ Loading {s['name']}"
         if s := _STOPPING.search(msg):
             return f"■ Unloading {s['name']}"
-        if s := _EXITED.search(msg):
-            return (f"  {s['name']} unloaded" if s["status"] == "0"
-                    else f"✖ {s['name']} stopped with status {s['status']}")
         if "llama_server: model loaded" in rest:
             # A server's timestamps count from its own start, so this one is the load time.
             took = f" in {_seconds(m['ts']):.2f} s" if m["ts"] else ""

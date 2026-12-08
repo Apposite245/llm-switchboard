@@ -1,6 +1,8 @@
 """Minimal GGUF header reader: pulls metadata key/values, never touches tensor data."""
 from __future__ import annotations
 
+import os
+import re
 import struct
 from pathlib import Path
 
@@ -34,15 +36,62 @@ FILE_TYPES = {
 }
 
 
+_MAX_ARRAY_COUNT = 10_000_000
+_MAX_SKIP_DEPTH = 4
+_TOOL_TEMPLATE_RE = re.compile(r"\btools?\b", re.I)
+
+
 class _Reader:
-    def __init__(self, fh):
+    _CHUNK = 1 << 20  # 1 MiB chunk reads; keeps vocab-array skips in RAM with zero syscalls per token
+
+    def __init__(self, fh, size: int = 0):
         self.fh = fh
+        self.size = size
+        self._buf = b""
+        self._off = 0
+        self._base = 0  # file offset corresponding to _buf[0]
+
+    @property
+    def _pos(self) -> int:
+        return self._base + self._off
+
+    def _fill(self, need: int) -> None:
+        rem = self._buf[self._off:]
+        self._base += self._off
+        self._off = 0
+        chunks = [rem] if rem else []
+        have = len(rem)
+        while have < need:
+            chunk = self.fh.read(max(self._CHUNK, need - have))
+            if not chunk:
+                raise EOFError("truncated GGUF header")
+            chunks.append(chunk)
+            have += len(chunk)
+        self._buf = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+
+    def _seek_rel(self, delta: int) -> None:
+        if delta < 0:
+            raise ValueError("negative GGUF seek")
+        if self.size and self._pos + delta > self.size:
+            raise EOFError("truncated GGUF header")
+        nxt = self._off + delta
+        if nxt <= len(self._buf):
+            self._off = nxt
+            return
+        target = self._base + nxt
+        self.fh.seek(target, os.SEEK_SET)
+        self._base = target
+        self._buf = b""
+        self._off = 0
 
     def raw(self, n: int) -> bytes:
-        b = self.fh.read(n)
-        if len(b) != n:
-            raise EOFError("truncated GGUF header")
-        return b
+        if n == 0:
+            return b""
+        if self._off + n > len(self._buf):
+            self._fill(n)
+        out = self._buf[self._off:self._off + n]
+        self._off += n
+        return out
 
     def scalar(self, vtype: int):
         return struct.unpack(_FIXED_FMT[vtype], self.raw(_FIXED_SIZE[vtype]))[0]
@@ -53,22 +102,51 @@ class _Reader:
             raise ValueError("implausible GGUF string length")
         return self.raw(length).decode("utf-8", errors="replace")
 
-    def skip_value(self, vtype: int) -> None:
+    def _skip_string_array(self, count: int) -> None:
+        unpack_q = struct.unpack_from
+        buf = self._buf
+        off = self._off
+        blen = len(buf)
+        for _ in range(count):
+            if off + 8 > blen:
+                self._off = off
+                self._fill(8)
+                buf = self._buf
+                off = self._off
+                blen = len(buf)
+            (length,) = unpack_q("<Q", buf, off)
+            off += 8
+            nxt = off + length
+            if nxt <= blen:
+                off = nxt
+            else:
+                self._off = off
+                self._seek_rel(length)
+                buf = self._buf
+                off = self._off
+                blen = len(buf)
+        self._off = off
+
+    def skip_value(self, vtype: int, depth: int = 0) -> None:
+        if depth > _MAX_SKIP_DEPTH:
+            raise ValueError("GGUF array nesting too deep")
         if vtype in _FIXED_SIZE:
-            self.fh.seek(_FIXED_SIZE[vtype], 1)
+            self._seek_rel(_FIXED_SIZE[vtype])
         elif vtype == STRING:
             (length,) = struct.unpack("<Q", self.raw(8))
-            self.fh.seek(length, 1)
+            self._seek_rel(length)
         elif vtype == ARRAY:
-            (elem_type,) = struct.unpack("<I", self.raw(4))
-            (count,) = struct.unpack("<Q", self.raw(8))
+            elem_type, count = struct.unpack("<IQ", self.raw(12))
+            if count > _MAX_ARRAY_COUNT:
+                raise ValueError("implausible GGUF array length")
             if elem_type in _FIXED_SIZE:
-                self.fh.seek(_FIXED_SIZE[elem_type] * count, 1)
+                self._seek_rel(_FIXED_SIZE[elem_type] * count)
             elif elem_type == STRING:
-                # Token vocabularies land here; seek past each entry rather than materialising it.
+                # Token vocabularies land here; step through the chunk buffer without materialising strings.
+                self._skip_string_array(count)
+            elif elem_type == ARRAY:
                 for _ in range(count):
-                    (length,) = struct.unpack("<Q", self.raw(8))
-                    self.fh.seek(length, 1)
+                    self.skip_value(ARRAY, depth + 1)
             else:
                 raise ValueError(f"unsupported GGUF array element type {elem_type}")
         else:
@@ -91,7 +169,7 @@ CAPABILITY_KEYS = {"tokenizer.chat_template", "clip.has_vision_encoder", "clip.h
 REASONING_MARKERS = ("<think>", "enable_thinking", "reasoning_content", "reasoning_effort")
 
 
-def read_capabilities(path: str | Path) -> dict:
+def read_capabilities(path: str | Path, max_kv: int = 8000) -> dict:
     """Chat template and projector encoder flags.
 
     Needs a full header walk because the template sits after the vocab arrays;
@@ -99,14 +177,17 @@ def read_capabilities(path: str | Path) -> dict:
     """
     out: dict = {}
     try:
-        with open(path, "rb", buffering=1 << 20) as fh:
-            r = _Reader(fh)
+        size = os.path.getsize(path)
+        with open(path, "rb", buffering=0) as fh:
+            r = _Reader(fh, size)
             if r.raw(4) != GGUF_MAGIC:
                 return {}
-            r.raw(4)
+            version, = struct.unpack("<I", r.raw(4))
+            if version not in (2, 3):
+                return {}
             r.raw(8)
             kv_count, = struct.unpack("<Q", r.raw(8))
-            for _ in range(kv_count):
+            for _ in range(min(kv_count, max_kv)):
                 key = r.string()
                 vtype, = struct.unpack("<I", r.raw(4))
                 if key in CAPABILITY_KEYS:
@@ -115,10 +196,10 @@ def read_capabilities(path: str | Path) -> dict:
                     r.skip_value(vtype)
     except (OSError, EOFError, ValueError, struct.error):
         pass
-    template = out.get("tokenizer.chat_template") or ""
+    template = str(out.get("tokenizer.chat_template") or "")
     return {
         "reasoning": any(marker in template for marker in REASONING_MARKERS),
-        "tools": "tool" in template,
+        "tools": bool(_TOOL_TEMPLATE_RE.search(template)),
         "vision": bool(out.get("clip.has_vision_encoder")),
         "audio": bool(out.get("clip.has_audio_encoder")),
     }
@@ -128,8 +209,9 @@ def read_metadata(path: str | Path, max_kv: int = 4000) -> dict:
     """Return GGUF header metadata as a plain dict. Returns {} for anything unreadable."""
     out: dict = {}
     try:
-        with open(path, "rb") as fh:
-            r = _Reader(fh)
+        size = os.path.getsize(path)
+        with open(path, "rb", buffering=0) as fh:
+            r = _Reader(fh, size)
             if r.raw(4) != GGUF_MAGIC:
                 return {}
             version, = struct.unpack("<I", r.raw(4))
@@ -141,14 +223,19 @@ def read_metadata(path: str | Path, max_kv: int = 4000) -> dict:
             for _ in range(min(kv_count, max_kv)):
                 key = r.string()
                 vtype, = struct.unpack("<I", r.raw(4))
+                # Stop once tokenizer arrays begin if core metadata has already been seen,
+                # so we never skip .expert_count / general.file_type / general.size_label
+                # that sit before the vocab section.
+                if key.startswith("tokenizer.") and sum(
+                    1 for probe in _ENOUGH if any(k.endswith(probe) or k == probe for k in out)
+                ) == len(_ENOUGH):
+                    break
                 if _is_wanted(key):
                     value = r.read_value(vtype)
                     if value is not None:
                         out[key] = value
                 else:
                     r.skip_value(vtype)
-                if sum(1 for probe in _ENOUGH if any(k.endswith(probe) or k == probe for k in out)) == len(_ENOUGH):
-                    break
     except (OSError, EOFError, ValueError, struct.error):
         return out
     return out

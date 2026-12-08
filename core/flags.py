@@ -486,11 +486,20 @@ def defaults() -> dict[str, Any]:
     return {s.key: s.default for s in SPECS if s.default is not None}
 
 
+def llama_env(values: dict[str, Any]) -> dict[str, str]:
+    """Environment variables for llama-server (passes API key out of argv)."""
+    key = str(values.get("api_key") or "").strip()
+    return {"LLAMA_API_KEY": key} if key else {}
+
+
 def build_argv(binary: str | Path, model: str | Path, values: dict[str, Any],
-               extra: str = "", specs: Sequence[FlagSpec] = SPECS) -> list[str]:
+               extra: str = "", specs: Sequence[FlagSpec] = SPECS,
+               include_api_key: bool = False) -> list[str]:
     """Full argv for llama-server, in a stable, readable order."""
     argv: list[str] = [str(binary), "--model", str(model)]
     for spec in specs:
+        if spec.key == "api_key" and not include_api_key:
+            continue
         if spec.key in values:
             argv.extend(spec.emit(values[spec.key]))
     if extra.strip():
@@ -499,25 +508,75 @@ def build_argv(binary: str | Path, model: str | Path, values: dict[str, Any],
 
 
 def split_extra(text: str) -> list[str]:
-    """Split a free-text extra-args box into argv tokens. Double quotes group words that
-    contain spaces and are removed, as a shell would: the process is started from a list,
-    so a quote left in a token would reach the server as part of the value."""
-    tokens = re.findall(r'(?:[^\s"]|"[^"]*")+', text.strip())
-    return [t for t in (token.replace('"', "") for token in tokens) if t]
+    """Split a free-text extra-args box into argv tokens, preserving embedded quotes inside
+    single-quoted JSON values (e.g. --chat-template-kwargs '{"enable_thinking":false}') and
+    escaped quotes inside double-quoted strings."""
+    s = text.strip()
+    if not s:
+        return []
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_quote:
+            if ch == "\\" and in_quote == '"' and i + 1 < n and s[i + 1] in ('"', "\\"):
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
 
 
-def quote(token: str) -> str:
-    return f'"{token}"' if (" " in token or "\t" in token) and not token.startswith('"') else token
+_PS_META_RE = re.compile(r'[\s\t$`"\';{}|&<>()]')
+_NUM_TOKEN_RE = re.compile(r"^-\d+(?:\.\d+)?$")
+
+
+def quote(token: str, ps: bool = False) -> str:
+    if ps:
+        if not token or _PS_META_RE.search(token):
+            return "'" + token.replace("'", "''") + "'"
+        return token
+    if (" " in token or "\t" in token or '"' in token) and not (
+        len(token) >= 2 and token[0] == '"' and token[-1] == '"'
+    ):
+        return '"' + token.replace('"', '\\"') + '"'
+    return token
 
 
 def format_command(argv: Sequence[str], multiline: bool = False) -> str:
-    tokens = [quote(t) for t in argv]
+    tokens = [quote(t, ps=multiline) for t in argv]
     if not multiline:
         return " ".join(tokens)
     lines = [tokens[0]]
     i = 1
     while i < len(tokens):
-        if tokens[i].startswith("-") and i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+        raw_cur = argv[i]
+        raw_next = argv[i + 1] if i + 1 < len(argv) else ""
+        is_value = bool(raw_next) and (not raw_next.startswith("-") or bool(_NUM_TOKEN_RE.match(raw_next)))
+        if raw_cur.startswith("-") and i + 1 < len(tokens) and is_value:
             lines.append(f"{tokens[i]} {tokens[i + 1]}")
             i += 2
         else:
@@ -530,6 +589,7 @@ _FLAG_TOKEN_RE = re.compile(r"--[A-Za-z0-9][\w-]*")
 _DEF_LINE_RE = re.compile(r"^\s{0,4}-{1,2}[A-Za-z0-9]")
 # llama.cpp pads the flag list to a fixed width and starts descriptions here.
 DESC_COL = 40
+_MULTI_SPACE_SPLIT = re.compile(r"\s{2,}")
 
 
 def _split_definition(line: str) -> tuple[str, str]:
@@ -537,6 +597,10 @@ def _split_definition(line: str) -> tuple[str, str]:
     if (len(line) > DESC_COL and line[DESC_COL - 2:DESC_COL].isspace()
             and not line[DESC_COL].isspace()):
         return line[:DESC_COL], line[DESC_COL:]
+    stripped = line.lstrip()
+    parts = _MULTI_SPACE_SPLIT.split(stripped, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0], parts[1]
     return line, ""
 
 

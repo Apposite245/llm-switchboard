@@ -28,6 +28,9 @@ ROUTER_RESERVED_KEYS = frozenset({"host", "port", "alias", "api_key", "metrics",
 MAX_OUTPUT_TOKENS = 32768
 
 _capability_cache: dict[tuple[str, int, int], dict] = {}
+_capability_inflight: dict[tuple[str, int, int], threading.Event] = {}
+_ctx_cache: dict[tuple[str, int, int], int] = {}
+_capability_lock = threading.Lock()
 
 
 def ini_path() -> Path:
@@ -83,16 +86,49 @@ def _capabilities(path: Path) -> dict:
     except OSError:
         return {}
     key = (str(path).lower(), st.st_size, int(st.st_mtime))
-    if key not in _capability_cache:
-        _capability_cache[key] = gguf.read_capabilities(path)
-    return _capability_cache[key]
+    while True:
+        with _capability_lock:
+            cached = _capability_cache.get(key)
+            if cached is not None:
+                return cached
+            event = _capability_inflight.get(key)
+            if event is None:
+                event = threading.Event()
+                _capability_inflight[key] = event
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            event.wait()
+            continue
+        try:
+            caps = gguf.read_capabilities(path)
+        finally:
+            with _capability_lock:
+                _capability_inflight.pop(key, None)
+                event.set()
+        with _capability_lock:
+            _capability_cache[key] = caps
+        return caps
 
 
 def _context_for(values: dict, quant: scanner.GgufFile) -> int:
     ctx = int(values.get("ctx_size") or 0)
     if ctx > 0:
         return ctx
-    return int(gguf.summarize(gguf.read_metadata(quant.path)).get("n_ctx_train") or 0)
+    try:
+        st = quant.path.stat()
+    except OSError:
+        return 0
+    key = (str(quant.path).lower(), st.st_size, int(st.st_mtime))
+    with _capability_lock:
+        cached = _ctx_cache.get(key)
+    if cached is not None:
+        return cached
+    trained = int(gguf.summarize(gguf.read_metadata(quant.path)).get("n_ctx_train") or 0)
+    with _capability_lock:
+        _ctx_cache[key] = trained
+    return trained
 
 
 def build(store, repos: list[scanner.ModelRepo],
@@ -162,10 +198,28 @@ def write_if_changed(path: Path, text: str) -> bool:
             return False
     except OSError:
         pass
-    # A name of its own per writer: two publishes can overlap on worker threads.
-    tmp = path.with_suffix(f"{path.suffix}.{threading.get_ident()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    # Unique temp name per writer; retry briefly on transient Windows reader locks.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(text, encoding="utf-8")
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                last_err = None
+                break
+            except PermissionError as err:
+                last_err = err
+                time.sleep(0.03 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return True
 
 
@@ -183,10 +237,11 @@ def _sections(text: str) -> dict[str, str]:
 
 
 def read_sections() -> dict[str, str]:
-    try:
-        return _sections(ini_path().read_text(encoding="utf-8"))
-    except OSError:
-        return {}
+    with MANIFEST_LOCK:
+        try:
+            return _sections(ini_path().read_text(encoding="utf-8"))
+        except OSError:
+            return {}
 
 
 def diff(applied: dict[str, str], current: dict[str, str]) -> list[str]:
@@ -201,9 +256,9 @@ def publish(store, repos: list[scanner.ModelRepo], values: dict[str, Any],
     manifest["apiKey"] = str(values.get("api_key") or "")
     manifest["iniPath"] = str(ini_path())
 
-    changed = diff(read_sections(), _sections(ini_text))
-    write_if_changed(ini_path(), ini_text)
     with MANIFEST_LOCK:
+        changed = diff(read_sections(), _sections(ini_text))
+        write_if_changed(ini_path(), ini_text)
         previous = {}
         try:
             previous = json.loads(manifest_path().read_text(encoding="utf-8"))
@@ -222,12 +277,11 @@ def publish(store, repos: list[scanner.ModelRepo], values: dict[str, Any],
 
 
 def argv(binary: str, values: dict[str, Any]) -> list[str]:
-    out = [str(binary), "--models-preset", str(ini_path()), "--models-max", "1",
-           "--host", str(values.get("host") or "127.0.0.1"),
-           "--port", str(int(values.get("port") or 8080))]
-    if values.get("api_key"):
-        out += ["--api-key", str(values["api_key"])]
-    return out
+    # API key is passed via LLAMA_API_KEY env var (see flags.llama_env) so it never
+    # appears in process command lines.
+    return [str(binary), "--models-preset", str(ini_path()), "--models-max", "1",
+            "--host", str(values.get("host") or "127.0.0.1"),
+            "--port", str(int(values.get("port") or 8080))]
 
 
 def _base_url(values: dict[str, Any]) -> str:

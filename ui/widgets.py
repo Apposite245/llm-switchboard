@@ -5,7 +5,7 @@ import html
 from typing import Any, Callable
 
 from PySide6.QtCore import (QModelIndex, QObject, QRect, QRectF, QRunnable,
-                            QSize, Qt, Signal, QThreadPool)
+                            QSize, Qt, Signal, Slot, QThreadPool)
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
@@ -20,33 +20,60 @@ ROLE_BADGES = Qt.UserRole + 4
 
 
 # ------------------------------------------------------------------ background work
+_ACTIVE_WORKERS: set[Worker] = set()
+
+
 class _WorkerSignals(QObject):
     done = Signal(object)
     failed = Signal(str)
+
+    def __init__(self, worker: Worker, on_done: Callable, on_failed: Callable | None):
+        super().__init__()
+        self._worker = worker
+        self._on_done = on_done
+        self._on_failed = on_failed
+        self.done.connect(self._dispatch_done, Qt.QueuedConnection)
+        self.failed.connect(self._dispatch_failed, Qt.QueuedConnection)
+
+    @Slot(object)
+    def _dispatch_done(self, result: object) -> None:
+        _ACTIVE_WORKERS.discard(self._worker)
+        self._on_done(result)
+
+    @Slot(str)
+    def _dispatch_failed(self, message: str) -> None:
+        _ACTIVE_WORKERS.discard(self._worker)
+        if self._on_failed:
+            self._on_failed(message)
 
 
 class Worker(QRunnable):
     """Run a callable off the UI thread; result arrives on signals.done."""
 
-    def __init__(self, fn: Callable, *args, **kwargs):
+    def __init__(self, fn: Callable, on_done: Callable, on_failed: Callable | None, *args, **kwargs):
         super().__init__()
+        self.setAutoDelete(False)
         self.fn, self.args, self.kwargs = fn, args, kwargs
-        self.signals = _WorkerSignals()
+        self.signals = _WorkerSignals(self, on_done, on_failed)
 
     def run(self) -> None:
         try:
             result = self.fn(*self.args, **self.kwargs)
         except Exception as exc:  # a background failure must never kill the UI
-            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+            try:
+                self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+            except RuntimeError:
+                pass
             return
-        self.signals.done.emit(result)
+        try:
+            self.signals.done.emit(result)
+        except RuntimeError:
+            pass
 
 
 def run_async(fn: Callable, on_done: Callable, on_failed: Callable | None = None, *args, **kwargs) -> None:
-    worker = Worker(fn, *args, **kwargs)
-    worker.signals.done.connect(on_done)
-    if on_failed:
-        worker.signals.failed.connect(on_failed)
+    worker = Worker(fn, on_done, on_failed, *args, **kwargs)
+    _ACTIVE_WORKERS.add(worker)
     QThreadPool.globalInstance().start(worker)
 
 

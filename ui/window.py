@@ -1,7 +1,10 @@
 """Main window: model library, generated flag panels, command preview, process control."""
 from __future__ import annotations
 
+from collections import deque
+import os
 from pathlib import Path
+import time
 
 from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QStandardItem, QStandardItemModel, QTextCursor
@@ -51,18 +54,24 @@ class MainWindow(QMainWindow):
         self._loading_profile = False
         self._library_signature: tuple = ()
         self._scan_in_flight = False
+        self._scan_pending: bool | None = None  # queued rescan quiet flag if triggered mid-scan
         # models.ini sections as of the router's last start/reload.
         self._applied_sections: dict[str, str] = {}
         self._reloading_sections: dict[str, str] = {}
         self._published_models = 0
-        # What the running ninfer-serve was started with, for the manifest entry.
+        self._publish_seq = 0
+        # What the running ninfer-serve was started with, for the manifest entry and live URL.
         self._ninfer_launch: tuple[dict, str] | None = None
+        self._ninfer_launch_url = ""
         # Host, port and key the running llama.cpp server was started with. While it runs,
         # its address must not follow whichever model happens to be selected.
         self._llama_launch_values: dict | None = None
         self._gpu_poll_in_flight = False
         self._process_poll_in_flight = False
+        self._process_poll_pending = False
         self._ninfer_model_id = ""
+        self._pending_start: tuple[str, object] | None = None
+        self._port_probe_cache: tuple[int, float, bool] = (0, 0.0, False)
         # A crash can leave the previous session's NInfer advertised in local-llama.json.
         ninfer.clear_running()
 
@@ -87,6 +96,7 @@ class MainWindow(QMainWindow):
         self.strata_server.log.connect(lambda text: self._append_to(self.strata_console, text))
         self.strata_server.state_changed.connect(self._on_strata_state)
         self._strata_config = ""  # what the running Strata was started with
+        self._strata_launch_url = ""
         self._strata_model_id = ""
         # Which llama.cpp engine the Start button launches; the NInfer view does not change it.
         saved_mode = self.store.get("mode") or MODE_SINGLE
@@ -609,7 +619,7 @@ class MainWindow(QMainWindow):
         self.strata_console = self._make_console(page, "strata")
         self.console_tabs.addTab(self.console, "llama.cpp")
         self.console_tabs.addTab(self.ninfer_console, "NInfer")
-        self.console_tabs.addTab(self.strata_console, "Strata")
+        self.console_tabs.addTab(self.strata_console, "Strata / Basalt")
         layout.addWidget(self.console_tabs, 1)
         return page
 
@@ -621,7 +631,7 @@ class MainWindow(QMainWindow):
         # Both forms of the log are kept, so the Readable view switch re-renders without losing lines.
         view.engine = engine
         view.summarizer = logview.Summarizer(engine)
-        view.raw_log, view.readable_log = [], []
+        view.raw_log, view.readable_log = deque(maxlen=LOG_CHUNKS_KEPT), deque(maxlen=LOG_CHUNKS_KEPT)
         return view
 
     def _clear_console(self, console: QPlainTextEdit) -> None:
@@ -632,7 +642,6 @@ class MainWindow(QMainWindow):
 
     def _on_readable_toggled(self, on: bool) -> None:
         self.store.set("console_readable", on)
-        self.store.save()
         for console in (self.console, self.ninfer_console, self.strata_console):
             console.setPlainText("".join(console.readable_log if on else console.raw_log))
             console.verticalScrollBar().setValue(console.verticalScrollBar().maximum())
@@ -650,7 +659,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(4, 8, 8, 8)
         layout.setSpacing(12)
 
-        self.proc_card = Card("Running llama-server processes", page)
+        self.proc_card = Card("Running inference servers", page)
         self.proc_empty = QLabel("Nothing running.", self.proc_card)
         self.proc_empty.setObjectName("Hint")
         self.proc_card.add_widget(self.proc_empty)
@@ -702,7 +711,8 @@ class MainWindow(QMainWindow):
 
     def _on_flags_probed(self, probed: tuple) -> None:
         binary, result = probed  # the binary that was asked, not the one selected by now
-        self.supported_cache[binary] = result
+        if result:
+            self.supported_cache[binary] = result
         self._update_preview()
 
     def _available_flags(self, probe: bool = False) -> set[str]:
@@ -710,7 +720,10 @@ class MainWindow(QMainWindow):
         if the background probe has not answered yet - a start must not pass a flag it rejects."""
         binary = self._current_binary()
         if probe and binary and binary not in self.supported_cache:
-            self.supported_cache[binary] = flagmod.supported_flags(binary)
+            # Cap synchronous UI-thread probe to 10 s so startup/ControlBridge never freezes for 90 s.
+            result = flagmod.supported_flags(binary, timeout=10)
+            if result:
+                self.supported_cache[binary] = result
         return self.supported_cache.get(binary, set())
 
     def _add_binary(self) -> None:
@@ -782,13 +795,18 @@ class MainWindow(QMainWindow):
         menu.exec(self.model_list.viewport().mapToGlobal(point))
 
     def _reveal(self, folder: Path) -> None:
-        import subprocess
-        subprocess.Popen(["explorer", str(folder)], creationflags=runtime.CREATE_NO_WINDOW)
+        try:
+            os.startfile(str(folder))
+        except OSError:
+            pass
 
     def _rescan(self, quiet: bool = False) -> None:
         if self._scan_in_flight:
+            # Never drop an explicit rescan triggered while a periodic quiet scan is running.
+            self._scan_pending = quiet if self._scan_pending is None else (self._scan_pending and quiet)
             return
         self._scan_in_flight = True
+        self._scan_pending = None
         roots = list(self.store.get("model_roots") or [])
         extras = list(self.store.get("extra_models") or [])
         self._scan_quiet = quiet
@@ -800,10 +818,18 @@ class MainWindow(QMainWindow):
 
     def _on_scan_done(self, repos: list) -> None:
         self._on_models_loaded(repos, self._scan_quiet)
+        if self._scan_pending is not None:
+            pending_quiet = self._scan_pending
+            self._scan_pending = None
+            self._rescan(quiet=pending_quiet)
 
     def _on_scan_failed(self, message: str) -> None:
         self._scan_in_flight = False
         self.status_label.setText(f"Scan failed: {message}")
+        if self._scan_pending is not None:
+            pending_quiet = self._scan_pending
+            self._scan_pending = None
+            self._rescan(quiet=pending_quiet)
 
     @staticmethod
     def _signature(repos: list) -> tuple:
@@ -888,6 +914,10 @@ class MainWindow(QMainWindow):
                 if self.repo_by_key[key] is not self.current_repo:
                     self._load_repo(self.repo_by_key[key])
                 return
+        # If the selected model is currently hidden by an active search filter, still
+        # rebind current_repo to the fresh scan's ModelRepo so it doesn't stay stale.
+        if key in self.repo_by_key and self.repo_by_key[key] is not self.current_repo:
+            self._load_repo(self.repo_by_key[key])
 
     def _on_current_changed(self, current, _previous) -> None:
         if not current.isValid():
@@ -930,6 +960,7 @@ class MainWindow(QMainWindow):
 
     def _on_quant_changed(self) -> None:
         if self.current_repo and not self._loading_profile:
+            self._flush_pending()
             self._apply_profile(self.store.model_profile(self.current_repo.key))
             self._refresh_model_card()
             self._save_timer.start()  # remember the chosen quant, not only on the next flag edit
@@ -1062,18 +1093,29 @@ class MainWindow(QMainWindow):
         return "& " + flagmod.format_command(argv, multiline=True)
 
     def _update_preview(self) -> None:
+        router_port = int((profiles.global_defaults(self.store).get("port")) or 8080)
+        ninfer_port = int(self.ninfer_page.values.get("port") or 8082)
+        control_port = self.control.port if hasattr(self, "control") else control.DEFAULT_PORT
         if self._mode() == MODE_NINFER:
             self.ninfer_page.gpus = getattr(self, "_gpus", [])
             self.ninfer_page.server_running = self.ninfer_server.running
+            self.ninfer_page.router_port = router_port
             self.ninfer_page.update_preview()
             return
         if self._mode() == MODE_STRATA:
             self.strata_page.server_running = self.strata_server.running
+            self.strata_page.reserved_ports = {
+                router_port: "the llama.cpp router",
+                ninfer_port: "NInfer",
+                control_port: "Switchboard's control API",
+            }
             self.strata_page.update_preview()
             return
         argv = self._argv()
-        set_plain_text(self.command_view,
-                       self._command_text(True) if argv else "Select a model and a llama-server binary.")
+        preview_text = self._command_text(True) if argv else "Select a model and a llama-server binary."
+        if argv and flagmod.llama_env(self._server_values()):
+            preview_text = "$env:LLAMA_API_KEY = '***'\n" + preview_text
+        set_plain_text(self.command_view, preview_text)
 
         in_router = self._llama_mode() == MODE_ROUTER
         self.router_hint.setVisible(in_router)
@@ -1092,9 +1134,17 @@ class MainWindow(QMainWindow):
             problems.append("Model file is missing from disk.")
 
         effective = self._effective()[0]
-        port = self._server_values().get("port")
-        if port and not self.server.running and runtime.port_in_use(int(port)):
-            problems.append(f"Port {int(port)} is already in use.")
+        port = int(self._server_values().get("port") or 0)
+        if port and not self.server.running:
+            cached_port, cached_at, cached_busy = self._port_probe_cache
+            now = time.monotonic()
+            if cached_port == port and (now - cached_at) < 1.5:
+                busy = cached_busy
+            else:
+                busy = runtime.port_in_use(port)
+                self._port_probe_cache = (port, now, busy)
+            if busy:
+                problems.append(f"Port {port} is already in use.")
 
         trained = self.current_meta.get("n_ctx_train")
         ctx = effective.get("ctx_size") or 0
@@ -1122,7 +1172,7 @@ class MainWindow(QMainWindow):
                 problems.append("Router mode only passes --long flags from Extra arguments; "
                                 f"ignored: {', '.join(dropped[:6])}. Use the long form.")
 
-        if quant:
+        if quant and not self.server.running:
             gpus = getattr(self, "_gpus", [])
             if gpus and quant.size > gpus[0].free_mb * 1024 * 1024:
                 problems.append(
@@ -1149,26 +1199,27 @@ class MainWindow(QMainWindow):
         values, extra = self.values.as_dict(), self.extra_args.text()
         profile = dict(self.store.model_profile(repo.key)) if repo else {}
 
-        if self._scope == SCOPE_ALL or not (repo and quant):
-            self.store.set("global_flags", {k: v for k, v in values.items()
-                                            if k not in profiles.MODEL_SCOPED_KEYS})
-            self.store.set("extra_args", extra)
-        else:
-            # Only what differs from what this model would inherit is stored, so later
-            # global changes still reach every setting it has not deliberately overridden.
-            profile["overrides"] = profiles.diff(values, profiles.base_values(self.store, repo, quant))
-            profile.pop("flags", None)
-            if extra != profiles.global_extra(self.store):
-                profile["extra_args"] = extra
+        with self.store.batch():
+            if self._scope == SCOPE_ALL or not (repo and quant):
+                self.store.set("global_flags", {k: v for k, v in values.items()
+                                                if k not in profiles.MODEL_SCOPED_KEYS})
+                self.store.set("extra_args", extra)
             else:
-                profile.pop("extra_args", None)
-
-        if repo:
-            profile["quant"] = self.quant_combo.currentData() or ""
-            if "overrides" not in profile:
-                profile["overrides"] = profiles.overrides(self.store, repo)
+                # Only what differs from what this model would inherit is stored, so later
+                # global changes still reach every setting it has not deliberately overridden.
+                profile["overrides"] = profiles.diff(values, profiles.base_values(self.store, repo, quant))
                 profile.pop("flags", None)
-            self.store.save_model_profile(repo.key, profile)
+                if extra != profiles.global_extra(self.store):
+                    profile["extra_args"] = extra
+                else:
+                    profile.pop("extra_args", None)
+
+            if repo:
+                profile["quant"] = self.quant_combo.currentData() or ""
+                if "overrides" not in profile:
+                    profile["overrides"] = profiles.overrides(self.store, repo)
+                    profile.pop("flags", None)
+                self.store.save_model_profile(repo.key, profile)
         self._refresh_override_markers()
         self._sync_router()
 
@@ -1182,11 +1233,13 @@ class MainWindow(QMainWindow):
         return self._llama_mode_value
 
     def _on_mode_changed(self) -> None:
+        self._flush_pending()
         mode = self._mode()
-        self.store.set("mode", mode)
-        if mode in (MODE_SINGLE, MODE_ROUTER):
-            self._llama_mode_value = mode
-            self.store.set("llama_mode", mode)
+        with self.store.batch():
+            self.store.set("mode", mode)
+            if mode in (MODE_SINGLE, MODE_ROUTER):
+                self._llama_mode_value = mode
+                self.store.set("llama_mode", mode)
         self._apply_mode_layout()
         self._sync_router()
         self._update_preview()
@@ -1235,13 +1288,25 @@ class MainWindow(QMainWindow):
         """Republish models.ini + manifest, then have a running router reload them."""
         if self._llama_mode() != MODE_ROUTER or not self.repos:
             return
-        run_async(router.publish, self._on_published, self._on_publish_failed,
-                  self.store, list(self.repos), self._server_values(), set(self._available_flags()))
+        self._publish_seq += 1
+        seq = self._publish_seq
+        snap = self.store.snapshot()
+        repos = list(self.repos)
+        srv_vals = dict(self._server_values())
+        avail = set(self._available_flags())
+
+        def _publish() -> tuple[int, list]:
+            return seq, router.publish(snap, repos, srv_vals, avail)
+
+        run_async(_publish, self._on_published, self._on_publish_failed)
 
     def _on_publish_failed(self, message: str) -> None:
         self.status_label.setText(f"Could not write models.ini: {message}")
 
-    def _on_published(self, _changed: list) -> None:
+    def _on_published(self, result: tuple) -> None:
+        seq, _changed = result
+        if seq != self._publish_seq:
+            return  # a newer publish is already in flight
         self._published_models = sum(len(r.quants) for r in self.repos)
         self._update_preview()
         if not self._router_running():
@@ -1250,7 +1315,7 @@ class MainWindow(QMainWindow):
         # publish can finish after the router already started from the same file.
         if not router.diff(self._applied_sections, router.read_sections()):
             return
-        run_async(router.loaded_models, self._on_router_load_state, None, self._server_values())
+        run_async(router.loaded_models, self._on_router_load_state, None, dict(self._server_values()))
 
     def _on_router_load_state(self, loaded: list | None) -> None:
         if not self._router_running():
@@ -1292,23 +1357,37 @@ class MainWindow(QMainWindow):
         """Start an engine from its button, asking first if it conflicts with a running one.
         After stopping the others, waits for their VRAM to drain: Strata sizes its expert cache
         from the VRAM free when it loads."""
-        def launch(*_args) -> None:
-            error = start()
-            if error:
-                QMessageBox.warning(self, "Cannot start", error)
+        if self._pending_start is not None:
+            return
 
         conflicts = self._conflicts(name)
         if not conflicts:
-            launch()
+            self._run_start_fn(start)
             return
         choice = self._ask_conflicts(conflicts, title)
         if choice == "stop":
             for _label, process in conflicts:
                 process.stop(wait=True)
+            self._pending_start = (name, start)
+            self._refresh_buttons()
             self.status_label.setText(f"Waiting for GPU memory to be released before starting {title}…")
-            run_async(control.settled_used_mb, launch, launch)
+            # Bound method receiver guarantees Qt delivers the callback on the main GUI thread.
+            run_async(control.settled_used_mb, self._finish_pending_start, self._finish_pending_start)
         elif choice == "anyway":
-            launch()
+            self._run_start_fn(start)
+
+    def _run_start_fn(self, start) -> None:
+        error = start()
+        if error:
+            QMessageBox.warning(self, "Cannot start", error)
+
+    def _finish_pending_start(self, *_args) -> None:
+        pending, self._pending_start = self._pending_start, None
+        self._refresh_buttons()
+        if pending is None:
+            return
+        _name, start = pending
+        self._run_start_fn(start)
 
     def _ask_conflicts(self, conflicts: list, title: str) -> str:
         """'stop', 'anyway' or 'cancel'."""
@@ -1337,21 +1416,65 @@ class MainWindow(QMainWindow):
     def _start_llama(self) -> str | None:
         """Start the llama.cpp engine. Returns why it could not rather than showing a dialog,
         because the control API calls this too and must never raise a modal box."""
+        if self._llama_mode() == MODE_ROUTER:
+            binary = self._current_binary()
+            if not binary:
+                return "Select a llama-server binary first."
+            if not Path(binary).is_file():
+                return f"{binary} does not exist."
+            if not self.repos:
+                return "The library has no models to serve."
+            launch_values = dict(self._server_values())
+            argv = router.argv(binary, launch_values)
+            snap = self.store.snapshot()
+            repos = list(self.repos)
+            cached_avail = self.supported_cache.get(binary)
+            self._pending_start = ("llama", None)
+            self._refresh_buttons()
+            self.status_label.setText("Preparing router presets…")
+
+            def _prepare() -> tuple:
+                avail = cached_avail if cached_avail is not None else flagmod.supported_flags(binary, timeout=10)
+                router.publish(snap, repos, launch_values, avail)
+                return argv, launch_values, binary, avail, router.read_sections(), sum(len(r.quants) for r in repos)
+
+            # Bound method receivers guarantee Qt delivers both callbacks on the main GUI thread.
+            run_async(_prepare, self._finish_llama_router_start, self._on_llama_prepare_failed)
+            return None
+
         argv = self._llama_argv(probe=True)
         if not argv:
             return "Select a model and a llama-server binary first."
-        if self._llama_mode() == MODE_ROUTER:
-            if not self.repos:
-                return "The library has no models to serve."
-            router.publish(self.store, list(self.repos), self._server_values(), self._available_flags(probe=True))
-            self._applied_sections = router.read_sections()
-            self._published_models = sum(len(r.quants) for r in self.repos)
-            self.publish_row.hide()
-        self._llama_launch_values = dict(self._server_values())
+        if not Path(argv[0]).is_file():
+            return f"{argv[0]} does not exist."
+        launch_values = dict(self._server_values())
+        self._llama_launch_values = launch_values
         self._show_console(self.console)
         self._clear_console(self.console)
-        self.server.start(argv)
+        self.server.start(argv, extra_env=flagmod.llama_env(launch_values))
         return None
+
+    def _finish_llama_router_start(self, result: tuple) -> None:
+        argv, launch_values, binary, avail, sections, count = result
+        if avail:
+            self.supported_cache[binary] = avail
+        self._applied_sections = sections
+        self._published_models = count
+        self.publish_row.hide()
+        self._llama_launch_values = launch_values
+        self._show_console(self.console)
+        self._clear_console(self.console)
+        # Start the process before clearing _pending_start so engine_state("llama") never
+        # dips to STATE_STOPPED between the async prepare and QProcess launch.
+        self.server.start(argv, extra_env=flagmod.llama_env(launch_values))
+        self._pending_start = None
+        self._refresh_buttons()
+        self._update_preview()
+
+    def _on_llama_prepare_failed(self, message: str) -> None:
+        self._pending_start = None
+        self._refresh_buttons()
+        self.status_label.setText(f"Could not start router: {message}")
 
     def _toggle_ninfer(self) -> None:
         if self.ninfer_server.running:
@@ -1367,10 +1490,12 @@ class MainWindow(QMainWindow):
         if not Path(argv[0]).is_file():
             return f"{argv[0]} does not exist."
         self.ninfer_page.persist()
+        launch_url = self.ninfer_page.health_url()
         self._ninfer_launch = (self.ninfer_page.values.as_dict(), str(self.ninfer_page.artifact()))
+        self._ninfer_launch_url = launch_url
         self._show_console(self.ninfer_console)
         self._clear_console(self.ninfer_console)
-        self.ninfer_server.start(argv, health_url=self.ninfer_page.health_url())
+        self.ninfer_server.start(argv, health_url=launch_url)
         return None
 
     def _toggle_strata(self) -> None:
@@ -1384,15 +1509,27 @@ class MainWindow(QMainWindow):
         argv = self.strata_page.argv()
         if not argv:
             return "Select a Strata config first."
+        config = self.strata_page.config()
         folder = self.strata_page.install_dir()
-        for path in (Path(argv[0]), strata.server_path(folder)):
+        cfg = strata.read_config(config) if config else {}
+        required = [Path(argv[0])]
+        if strata.basalt_model(cfg) is None:
+            required.append(strata.server_path(folder))
+        else:
+            required.append(strata.python_path(folder))
+        for path in required:
             if not path.is_file():
                 return f"{path} does not exist."
-        self._strata_config = str(self.strata_page.config())
+        launch_url = self.strata_page.health_url()
+        self._strata_config = str(config)
+        self._strata_launch_url = launch_url
         self._show_console(self.strata_console)
         self._clear_console(self.strata_console)
         # server.py resolves its own files from the Strata folder, as the setup's run script does.
-        self.strata_server.start(argv, health_url=self.strata_page.health_url(), cwd=folder)
+        # Basalt launches Python via `basalt.exe serve` without -u/-X utf8, so unbuffer and force UTF-8 via env.
+        extra_env = ({"PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"}
+                     if strata.basalt_model(cfg) is not None else None)
+        self.strata_server.start(argv, health_url=launch_url, cwd=folder, extra_env=extra_env)
         return None
 
     # ------------------------------------------------------------------ control API
@@ -1430,6 +1567,8 @@ class MainWindow(QMainWindow):
         raise ValueError(f"unknown engine {name!r}")
 
     def engine_state(self, name: str) -> str:
+        if self._pending_start and self._pending_start[0] == name:
+            return runtime.STATE_STARTING
         return self._engine(name).state
 
     def engine_info(self, name: str) -> dict:
@@ -1437,17 +1576,19 @@ class MainWindow(QMainWindow):
         if name == "ninfer":
             artifact = self.ninfer_page.artifact()
             launched = self._ninfer_launch[1] if self._ninfer_launch else None
+            url = self._ninfer_launch_url if (process.running and self._ninfer_launch_url) else self.ninfer_page.health_url()
             return {"state": process.state, "pid": process.pid or None,
-                    "url": self.ninfer_page.health_url(),
+                    "url": url,
                     # What is actually running, else what Start would launch.
                     "artifact": launched or (str(artifact) if artifact else None),
                     "model_id": self._ninfer_model_id or None}
         if name == "strata":
             config = self.strata_page.config()
+            url = self._strata_launch_url if (process.running and self._strata_launch_url) else self.strata_page.health_url()
             # "artifact" is the config, so suspend/resume and /strata/start treat it like
             # NInfer's artifact.
             return {"state": process.state, "pid": process.pid or None,
-                    "url": self.strata_page.health_url(),
+                    "url": url,
                     "artifact": self._strata_config or (str(config) if config else None),
                     "model_id": self._strata_model_id or None}
         effective = self._server_values()
@@ -1483,10 +1624,13 @@ class MainWindow(QMainWindow):
         consoles = {"ninfer": self.ninfer_console, "strata": self.strata_console}
         self._append_to(consoles.get(name, self.console), text)
 
-    def _on_server_state(self, _state: str) -> None:
+    def _on_server_state(self, state: str) -> None:
+        if state == runtime.STATE_STOPPED:
+            self._llama_launch_values = None
         self._refresh_buttons()
         self._refresh_status()
         self._refresh_machine(force=True)
+        self._update_preview()
 
     def _on_ninfer_state(self, state: str) -> None:
         if state == runtime.STATE_READY and self._ninfer_launch:
@@ -1495,18 +1639,24 @@ class MainWindow(QMainWindow):
                       values, artifact, self.ninfer_server.pid)
         elif state == runtime.STATE_STOPPED and self._ninfer_launch:
             self._ninfer_launch = None
+            self._ninfer_launch_url = ""
             self._ninfer_model_id = ""
-            run_async(ninfer.clear_running, lambda _r: None)
+            run_async(ninfer.clear_running, self._on_ninfer_cleared)
         self._refresh_buttons()
         self._refresh_status()
         self._refresh_machine(force=True)
         self._update_preview()  # the page's port-in-use check depends on the server state
 
+    def _on_ninfer_cleared(self, _res: object) -> None:
+        pass
+
     def _on_strata_state(self, state: str) -> None:
         if state == runtime.STATE_READY:
-            run_async(strata.served_model_id, self._on_strata_model_id, None, self.strata_page.health_url())
+            url = self._strata_launch_url or self.strata_page.health_url()
+            run_async(strata.served_model_id, self._on_strata_model_id, None, url)
         elif state == runtime.STATE_STOPPED:
             self._strata_config = ""
+            self._strata_launch_url = ""
             self._strata_model_id = ""
         self._refresh_buttons()
         self._refresh_status()
@@ -1519,27 +1669,33 @@ class MainWindow(QMainWindow):
         self._strata_model_id = model_id
         self._refresh_status()
         if model_id:
-            self.status_label.setText(f"Strata serving {model_id} at {self.strata_page.health_url()}/v1")
+            url = self._strata_launch_url or self.strata_page.health_url()
+            self.status_label.setText(f"Strata serving {model_id} at {url}/v1")
 
-    def _style_button(self, button: QPushButton, state: str, start_text: str, stop_text: str) -> None:
+    def _style_button(self, button: QPushButton, state: str, start_text: str, stop_text: str,
+                      busy: bool = False) -> None:
         labels = {
             runtime.STATE_STOPPED: start_text,
             runtime.STATE_STARTING: stop_text,
             runtime.STATE_READY: stop_text,
             runtime.STATE_STOPPING: "Stopping…",
         }
-        button.setText(labels.get(state, start_text))
+        button.setText("Starting…" if busy else labels.get(state, start_text))
         button.setProperty("accent", state == runtime.STATE_STOPPED)
         button.setProperty("danger", state in (runtime.STATE_STARTING, runtime.STATE_READY))
         button.style().unpolish(button)
         button.style().polish(button)
-        button.setEnabled(state != runtime.STATE_STOPPING)
+        button.setEnabled(state != runtime.STATE_STOPPING and not busy)
 
     def _refresh_buttons(self) -> None:
+        pending_name = self._pending_start[0] if self._pending_start else ""
         noun = "router" if (self._router_running() or self._llama_mode() == MODE_ROUTER) else "server"
-        self._style_button(self.start_button, self.server.state, self._start_label(), f"Stop {noun}")
-        self._style_button(self.ninfer_button, self.ninfer_server.state, "Start NInfer", "Stop NInfer")
-        self._style_button(self.strata_button, self.strata_server.state, "Start Strata", "Stop Strata")
+        self._style_button(self.start_button, self.server.state, self._start_label(), f"Stop {noun}",
+                           busy=(pending_name == "llama"))
+        self._style_button(self.ninfer_button, self.ninfer_server.state, "Start NInfer", "Stop NInfer",
+                           busy=(pending_name == "ninfer"))
+        self._style_button(self.strata_button, self.strata_server.state, "Start Strata", "Stop Strata",
+                           busy=(pending_name == "strata"))
         self.start_button.setVisible(self._mode() not in PAGE_MODES or self.server.running)
         # NInfer and Strata are optional. Their Start buttons appear once the engine has a
         # folder, or while its page is open, so someone who only uses llama.cpp is not shown
@@ -1561,13 +1717,16 @@ class MainWindow(QMainWindow):
                 if self.server.state == runtime.STATE_READY else ""
             parts.append(f"{noun} {self._word(self.server.state)}{served}{where}")
         if self.ninfer_server.running:
-            where = f" — {self.ninfer_page.health_url()}" \
-                if self.ninfer_server.state == runtime.STATE_READY else ""
-            parts.append(f"NInfer {self._word(self.ninfer_server.state)}{where}")
+            ready = self.ninfer_server.state == runtime.STATE_READY
+            url = self._ninfer_launch_url or self.ninfer_page.health_url()
+            model = f" — {self._ninfer_model_id}" if ready and self._ninfer_model_id else ""
+            where = (f" at {url}" if model else f" — {url}") if ready else ""
+            parts.append(f"NInfer {self._word(self.ninfer_server.state)}{model}{where}")
         if self.strata_server.running:
             ready = self.strata_server.state == runtime.STATE_READY
+            url = self._strata_launch_url or self.strata_page.health_url()
             model = f" — {self._strata_model_id}" if ready and self._strata_model_id else ""
-            where = f" at {self.strata_page.health_url()}" if ready else ""
+            where = f" at {url}" if ready else ""
             parts.append(f"Strata {self._word(self.strata_server.state)}{model}{where}")
         return parts
 
@@ -1586,10 +1745,7 @@ class MainWindow(QMainWindow):
         if not self._ninfer_running():
             return
         self._ninfer_model_id = model_id
-        parts = [f"NInfer running — {model_id} at {self.ninfer_page.health_url()}"
-                 if part.startswith("NInfer") else part for part in self._engine_status()]
-        parts.append(self._control_status())
-        self.engine_label.setText("   ·   ".join(parts))
+        self._refresh_status()
         self.status_label.setText(f"NInfer advertised in {router.manifest_path().name} as {model_id}")
 
     def _append_ninfer_log(self, text: str) -> None:
@@ -1603,8 +1759,6 @@ class MainWindow(QMainWindow):
         for log, part in ((console.raw_log, text), (console.readable_log, readable)):
             if part:
                 log.append(part)
-                if len(log) > LOG_CHUNKS_KEPT:
-                    del log[:len(log) - LOG_CHUNKS_KEPT]
         text = readable if self.readable.isChecked() else text
         if not text:
             return
@@ -1627,15 +1781,23 @@ class MainWindow(QMainWindow):
         # Listing processes starts a PowerShell each time, so the timer only does it while
         # the Processes tab is showing; state changes and the Refresh button force it.
         wanted = force or self.tabs.currentIndex() == PROCESSES_TAB
-        if wanted and not self._process_poll_in_flight:
-            self._process_poll_in_flight = True
-            run_async(runtime.running_servers, self._on_processes, self._on_processes_failed)
+        if wanted:
+            if self._process_poll_in_flight:
+                if force:
+                    self._process_poll_pending = True
+            else:
+                self._process_poll_in_flight = True
+                self._process_poll_pending = False
+                run_async(runtime.running_servers, self._on_processes, self._on_processes_failed)
 
     def _on_gpu_failed(self, _message: str) -> None:
         self._gpu_poll_in_flight = False
 
     def _on_processes_failed(self, _message: str) -> None:
         self._process_poll_in_flight = False
+        if self._process_poll_pending:
+            self._process_poll_pending = False
+            self._refresh_machine(force=True)
 
     def _on_save_error(self, message: str) -> None:
         if hasattr(self, "status_label"):
@@ -1665,27 +1827,35 @@ class MainWindow(QMainWindow):
             empty = QLabel("Nothing running.", self.proc_card)
             empty.setObjectName("Hint")
             self.proc_card.add_widget(empty)
-            return
+        else:
+            mine = {self.server.pid, self.ninfer_server.pid, self.strata_server.pid} - {0}
+            for server in servers:
+                row = QWidget(self.proc_card)
+                layout = QHBoxLayout(row)
+                layout.setContentsMargins(0, 0, 0, 0)
+                owned = server.pid in mine or (server.owner_pid and server.owner_pid in mine)
+                label = QLabel(server.label + ("   (started here)" if owned else ""), row)
+                layout.addWidget(label, 1)
+                stop = QPushButton("Stop", row)
+                stop.setProperty("danger", True)
+                stop.clicked.connect(lambda _c=False, s=server: self._stop_external(s))
+                layout.addWidget(stop)
+                self.proc_card.add_widget(row)
 
-        mine = {self.server.pid, self.ninfer_server.pid} - {0}
-        for server in servers:
-            row = QWidget(self.proc_card)
-            layout = QHBoxLayout(row)
-            layout.setContentsMargins(0, 0, 0, 0)
-            label = QLabel(server.label + ("   (started here)" if server.pid in mine else ""), row)
-            layout.addWidget(label, 1)
-            stop = QPushButton("Stop", row)
-            stop.setProperty("danger", True)
-            stop.clicked.connect(lambda _c=False, s=server: self._stop_external(s))
-            layout.addWidget(stop)
-            self.proc_card.add_widget(row)
+        if self._process_poll_pending:
+            self._process_poll_pending = False
+            self._refresh_machine(force=True)
 
     def _stop_external(self, server: runtime.ExternalServer) -> None:
-        if server.pid and server.pid == self.server.pid:
+        pids = {server.pid, server.owner_pid} - {0}
+        if self.server.pid and self.server.pid in pids:
             self.server.stop()
             return
-        if server.pid and server.pid == self.ninfer_server.pid:
+        if self.ninfer_server.pid and self.ninfer_server.pid in pids:
             self.ninfer_server.stop()
+            return
+        if self.strata_server.pid and self.strata_server.pid in pids:
+            self.strata_server.stop()
             return
         confirm = QMessageBox.question(
             self, "Stop server",
@@ -1701,7 +1871,11 @@ class MainWindow(QMainWindow):
         if geom.get("w") and geom.get("h"):
             self.resize(int(geom["w"]), int(geom["h"]))
         if geom.get("x") is not None and geom.get("y") is not None:
-            self.move(int(geom["x"]), int(geom["y"]))
+            x, y = int(geom["x"]), int(geom["y"])
+            # Only restore position if the title bar lands on a currently connected monitor.
+            screens = QGuiApplication.screens()
+            if any(s.availableGeometry().contains(x + 40, y + 20) for s in screens):
+                self.move(x, y)
 
     def closeEvent(self, event) -> None:
         self.store.set("window", {"x": self.x(), "y": self.y(),
@@ -1728,6 +1902,8 @@ class MainWindow(QMainWindow):
             if self._ninfer_launch:
                 # The finished signal may not be delivered once the window is closing.
                 ninfer.clear_running()
+        for timer in (self._save_timer, self._machine_timer, self._rescan_timer, self._control_retry):
+            timer.stop()
         self.control.shutdown()
         event.accept()
 

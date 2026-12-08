@@ -19,7 +19,9 @@ Requests that carry an Origin header (a web page) or an unexpected Host are refu
 """
 from __future__ import annotations
 
+import copy
 import json
+import math
 import socket
 import threading
 import time
@@ -75,16 +77,44 @@ class ControlBridge(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._closed = threading.Event()
+        self._mu = threading.Lock()
+        self._pending: list[dict[str, Any]] = []
         # Explicit queued connection: the signal is emitted from plain Python threads.
         self._call.connect(self._run, Qt.ConnectionType.QueuedConnection)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
+    def close(self) -> None:
+        """Fail all in-flight and future invocations so shutdown never deadlocks."""
+        self._closed.set()
+        with self._mu:
+            pending = list(self._pending)
+            self._pending.clear()
+        for box in pending:
+            box["error"] = ApiError(503, "Switchboard is shutting down")
+            box["done"].set()
 
     def invoke(self, fn: Callable[[], Any], timeout: float = STOP_TIMEOUT_S) -> Any:
         if threading.current_thread() is threading.main_thread():
             return fn()  # already on the GUI thread; queuing would deadlock
         box: dict[str, Any] = {"done": threading.Event(), "result": None, "error": None}
+        with self._mu:
+            if self._closed.is_set():
+                raise ApiError(503, "Switchboard is shutting down")
+            self._pending.append(box)
         self._call.emit((fn, box))
-        if not box["done"].wait(timeout):
-            raise ApiError(504, "Switchboard did not respond (GUI thread busy)")
+        try:
+            if not box["done"].wait(timeout):
+                raise ApiError(504, "Switchboard did not respond (GUI thread busy)")
+        finally:
+            with self._mu:
+                try:
+                    self._pending.remove(box)
+                except ValueError:
+                    pass
         if box["error"] is not None:
             raise box["error"]
         return box["result"]
@@ -92,6 +122,10 @@ class ControlBridge(QObject):
     @Slot(object)
     def _run(self, item) -> None:
         fn, box = item
+        if self._closed.is_set():
+            box["error"] = ApiError(503, "Switchboard is shutting down")
+            box["done"].set()
+            return
         try:
             box["result"] = fn()
         except Exception as error:  # noqa: BLE001 - handed back to the HTTP thread
@@ -111,12 +145,15 @@ def _gpu_free_mb() -> int | None:
     return gpus[0].free_mb if gpus else None
 
 
-def settled_used_mb(timeout: float = VRAM_SETTLE_S) -> int | None:
+def settled_used_mb(timeout: float = VRAM_SETTLE_S, stop_event: threading.Event | None = None) -> int | None:
     """GPU memory in use once it has stopped falling after a process exit."""
     deadline = time.monotonic() + timeout
     last = _gpu_used_mb()
     while last is not None and time.monotonic() < deadline:
-        time.sleep(0.5)
+        if stop_event is not None and stop_event.wait(0.5):
+            return last
+        if stop_event is None:
+            time.sleep(0.5)
         now = _gpu_used_mb()
         if now is None:
             return last
@@ -146,8 +183,17 @@ class Controller:
         self.target = target
         self.bridge = bridge
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         # engine -> {"artifact": str | None, "footprint_mb": int | None}
         self.suspended: dict[str, dict] = {}
+
+    def _suspended_copy(self) -> dict[str, dict]:
+        with self._state_lock:
+            return copy.deepcopy(self.suspended)
+
+    def _sleep(self, seconds: float) -> None:
+        if self.bridge._closed.wait(seconds):
+            raise ApiError(503, "Switchboard is shutting down")
 
     # -------------------------------------------------------------- queries
     def status(self) -> dict:
@@ -157,7 +203,7 @@ class Controller:
             "engines": info,
             "gpu": ({"name": gpus[0].name, "total_mb": gpus[0].total_mb,
                      "used_mb": gpus[0].used_mb, "free_mb": gpus[0].free_mb} if gpus else None),
-            "suspended": dict(self.suspended),
+            "suspended": self._suspended_copy(),
         }
 
     def _running(self, name: str) -> bool:
@@ -175,8 +221,8 @@ class Controller:
         while self._running(name):
             if time.monotonic() > deadline:
                 raise ApiError(504, f"{name} did not stop within {STOP_TIMEOUT_S} s")
-            time.sleep(0.2)
-        after = settled_used_mb()
+            self._sleep(0.2)
+        after = settled_used_mb(stop_event=self.bridge._closed)
         if before is None or after is None:
             return None
         return max(0, before - after)
@@ -191,7 +237,7 @@ class Controller:
                 break
             if time.monotonic() > deadline:
                 raise ApiError(504, f"{name} not ready after {int(timeout)} s")
-            time.sleep(0.5)
+            self._sleep(0.5)
         info = self.bridge.invoke(lambda: self.target.engine_info(name))
         if name in ("ninfer", "strata"):
             # /health can answer a moment before the model id is published; a client that
@@ -200,9 +246,11 @@ class Controller:
             # out the whole timeout. The key is fetched separately so /status never shows it.
             api_key = self.bridge.invoke(lambda: self.target.engine_api_key(name))
             while not (model_id := _served_model_id(info["url"], api_key)):
+                if self.target.engine_state(name) == runtime.STATE_STOPPED:
+                    raise ApiError(500, f"{name} exited before /v1/models became available - see its console tab")
                 if time.monotonic() > deadline:
                     raise ApiError(504, f"{name} is healthy but /v1/models lists no model")
-                time.sleep(0.5)
+                self._sleep(0.5)
             info["model_id"] = model_id
         return info
 
@@ -252,20 +300,26 @@ class Controller:
             for name in names:
                 info = self.bridge.invoke(lambda n=name: self.target.engine_info(n))
                 freed = self._stop_and_wait(name)
-                self.suspended[name] = {"artifact": info.get("artifact"), "footprint_mb": freed}
+                with self._state_lock:
+                    self.suspended[name] = {"artifact": info.get("artifact"), "footprint_mb": freed}
                 self._log(name, f"suspended via control API (released {freed} MB)"
                           if freed is not None else "suspended via control API")
-            return {"suspended": names, "records": self.suspended,
+            return {"suspended": names, "records": self._suspended_copy(),
                     "free_mb": _gpu_free_mb()}
 
     def resume(self, force: bool = False, vram_wait_s: float = DEFAULT_VRAM_WAIT_S,
                margin_mb: int = DEFAULT_MARGIN_MB, timeout: float | None = None) -> dict:
         with self._lock:
             resumed = {}
-            for name in [n for n in ENGINES if n in self.suspended]:
-                record = self.suspended[name]
+            pending_names = [n for n in ENGINES if n in self._suspended_copy()]
+            for name in pending_names:
+                with self._state_lock:
+                    record = copy.deepcopy(self.suspended.get(name))
+                if record is None:
+                    continue
                 if self._running(name):
-                    self.suspended.pop(name)
+                    with self._state_lock:
+                        self.suspended.pop(name, None)
                     resumed[name] = {"already_running": True}
                     continue
                 footprint = record.get("footprint_mb")
@@ -274,7 +328,7 @@ class Controller:
                     deadline = time.monotonic() + vram_wait_s
                     free = _gpu_free_mb()
                     while free is not None and free < needed and time.monotonic() < deadline:
-                        time.sleep(1)
+                        self._sleep(1)
                         free = _gpu_free_mb()
                     if free is not None and free < needed:
                         # Starting anyway would not fail on Windows - the driver would
@@ -282,8 +336,9 @@ class Controller:
                         # speed. Refuse, and keep the record so the call can be retried.
                         raise ApiError(409, f"not enough free VRAM to resume {name}",
                                        free_mb=free, needed_mb=needed, resumed=resumed)
-                resumed[name] = self._start(name, record.get("artifact"), True, timeout, False)
-                self.suspended.pop(name)
+                resumed[name] = self._start(name, record.get("artifact"), True, timeout, force)
+                with self._state_lock:
+                    self.suspended.pop(name, None)
                 self._log(name, "resumed via control API")
             return {"resumed": resumed, "free_mb": _gpu_free_mb()}
 
@@ -291,6 +346,28 @@ class Controller:
 def _same_artifact(a: str, b: str) -> bool:
     from pathlib import Path
     return Path(a).name.lower() == Path(b).name.lower()
+
+
+def _parse_host(raw: str) -> str:
+    s = (raw or "").strip()
+    if s.startswith("["):
+        end = s.find("]")
+        return s[1:end].lower() if end != -1 else s.lower()
+    if s.count(":") == 1:
+        return s.rsplit(":", 1)[0].lower()
+    return s.lower()
+
+
+def _parse_bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise ApiError(400, f"{name} must be a boolean")
 
 
 # ------------------------------------------------------------------ HTTP layer
@@ -302,11 +379,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: dict) -> None:
         data = json.dumps(body, indent=2).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _check_origin(self) -> None:
         """Refuse requests that come from a web page rather than a local tool.
@@ -318,7 +398,7 @@ class _Handler(BaseHTTPRequestHandler):
         """
         if self.headers.get("Origin"):
             raise ApiError(403, "requests from web pages are not accepted")
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        host = _parse_host(self.headers.get("Host") or "")
         if host not in ("127.0.0.1", "localhost", "::1", ""):
             raise ApiError(403, f"unexpected Host header {host!r}; use 127.0.0.1")
 
@@ -359,14 +439,19 @@ class _Handler(BaseHTTPRequestHandler):
                     margin_mb = int(body.get("margin_mb", DEFAULT_MARGIN_MB))
                 except (TypeError, ValueError) as error:
                     raise ApiError(400, "vram_wait_s and margin_mb must be numbers") from error
-                result = c.resume(force=bool(body.get("force", False)),
-                                  vram_wait_s=vram_wait_s, margin_mb=margin_mb)
+                if not math.isfinite(vram_wait_s) or vram_wait_s < 0 or vram_wait_s > 600:
+                    raise ApiError(400, "vram_wait_s must be between 0 and 600")
+                if margin_mb < 0 or margin_mb > 65536:
+                    raise ApiError(400, "margin_mb must be between 0 and 65536")
+                force = _parse_bool(body.get("force", False), "force")
+                result = c.resume(force=force, vram_wait_s=vram_wait_s, margin_mb=margin_mb)
             elif method == "POST" and path in ("/ninfer/start", "/llama/start", "/strata/start"):
                 name = path.split("/")[1]
                 # Strata's equivalent of an artifact is the strata-*.json config to run.
                 artifact = {"ninfer": body.get("artifact"), "strata": body.get("config")}.get(name)
-                result = c.start(name, artifact, wait=bool(body.get("wait", True)),
-                                 force=bool(body.get("force", False)))
+                wait = _parse_bool(body.get("wait", True), "wait")
+                force = _parse_bool(body.get("force", False), "force")
+                result = c.start(name, artifact, wait=wait, force=force)
             elif method == "POST" and path in ("/ninfer/stop", "/llama/stop", "/strata/stop"):
                 result = c.stop(path.split("/")[1])
             else:
@@ -427,7 +512,16 @@ class ControlServer:
         return True
 
     def shutdown(self) -> None:
-        if self._httpd:
-            self._httpd.shutdown()
-            self._httpd.server_close()
-            self._httpd = None
+        self.controller.bridge.close()
+        httpd, self._httpd = self._httpd, None
+        if httpd:
+            # Close the listener without blocking the GUI thread on long-lived handlers.
+            def _stop() -> None:
+                try:
+                    httpd.shutdown()
+                    httpd.server_close()
+                except OSError:
+                    pass
+            t = threading.Thread(target=_stop, name="control-shutdown", daemon=True)
+            t.start()
+            t.join(timeout=1.5)

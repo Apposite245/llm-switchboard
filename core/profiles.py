@@ -88,16 +88,23 @@ def migrate_legacy(store, repos: list[scanner.ModelRepo]) -> list[str]:
     customisation.
     """
     migrated = []
-    for repo in repos:
-        profile = store.model_profile(repo.key)
-        if "overrides" in profile or "flags" not in profile or not repo.quants:
-            continue
-        quant = next((q for q in repo.quants if str(q.path) == profile.get("quant")), repo.quants[0])
-        new = {"quant": profile.get("quant", ""),
-               "overrides": diff(profile.get("flags") or {}, base_values(store, repo, quant))}
-        extra = profile.get("extra_args")
-        if extra is not None and extra != global_extra(store):
-            new["extra_args"] = extra
-        store.save_model_profile(repo.key, new)
-        migrated.append(repo.key)
+    ctx = store.batch() if hasattr(store, "batch") else None
+    if ctx is not None:
+        ctx.__enter__()
+    try:
+        for repo in repos:
+            profile = store.model_profile(repo.key)
+            if "overrides" in profile or "flags" not in profile or not repo.quants:
+                continue
+            quant = next((q for q in repo.quants if str(q.path) == profile.get("quant")), repo.quants[0])
+            new = {"quant": profile.get("quant", ""),
+                   "overrides": diff(profile.get("flags") or {}, base_values(store, repo, quant))}
+            extra = profile.get("extra_args")
+            if extra is not None and extra != global_extra(store):
+                new["extra_args"] = extra
+            store.save_model_profile(repo.key, new)
+            migrated.append(repo.key)
+    finally:
+        if ctx is not None:
+            ctx.__exit__(None, None, None)
     return migrated

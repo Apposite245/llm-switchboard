@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
@@ -26,6 +27,8 @@ class NInferPage(QScrollArea):
         self._loading = False
         self.gpus: list = []
         self.server_running = False
+        self.router_port = 8080
+        self._port_probe_cache: tuple[int, float, bool] = (0, 0.0, False)
         self.values = FlagValues(ninfer.defaults(), self, specs_by_key=ninfer.SPECS_BY_KEY)
         self.values.changed.connect(self._on_value_changed)
         self.setWidgetResizable(True)
@@ -167,8 +170,12 @@ class NInferPage(QScrollArea):
         self.artifact_combo.blockSignals(True)
         self.artifact_combo.clear()
         for path in found:
-            size = scanner.human_size(path.stat().st_size) if path.exists() else ""
-            self.artifact_combo.addItem(f"{path.name}  ·  {size}", str(path))
+            try:
+                size = scanner.human_size(path.stat().st_size)
+            except OSError:
+                size = ""
+            label = f"{path.name}  ·  {size}" if size else path.name
+            self.artifact_combo.addItem(label, str(path))
         if not found:
             self.artifact_combo.addItem("No .ninfer artifacts in models\\", "")
         index = self.artifact_combo.findData(wanted)
@@ -196,7 +203,8 @@ class NInferPage(QScrollArea):
 
     def _on_flags_probed(self, probed: tuple) -> None:
         exe, result = probed  # the exe that was asked, not the folder selected by now
-        self.supported_cache[exe] = result
+        if result:
+            self.supported_cache[exe] = result
         self.update_preview()
 
     def _on_artifact_changed(self) -> None:
@@ -265,20 +273,32 @@ class NInferPage(QScrollArea):
         elif not exe.is_file():
             problems.append(f"{ninfer.SERVER_EXE} not found in {self.folder()}.")
         artifact = self.artifact()
-        port = self.values.get("port")
-        if port and not self.server_running and runtime.port_in_use(int(port)):
-            problems.append(f"Port {int(port)} is already in use.")
-        if int(port or 0) == 8080:
-            problems.append("Port 8080 is the llama.cpp router's; NInfer cannot share it.")
+        port = int(self.values.get("port") or 0)
+        if port and not self.server_running:
+            cached_port, cached_at, cached_busy = self._port_probe_cache
+            now = time.monotonic()
+            if cached_port == port and (now - cached_at) < 1.5:
+                busy = cached_busy
+            else:
+                busy = runtime.port_in_use(port)
+                self._port_probe_cache = (port, now, busy)
+            if busy:
+                problems.append(f"Port {port} is already in use.")
+        if port and port == self.router_port:
+            problems.append(f"Port {port} is the llama.cpp router's; NInfer cannot share it.")
         if self.values.get("draft_tokens") and not self.values.get("spec"):
             problems.append("Draft tokens are ignored without a speculative mode.")
         available = self.supported_cache.get(str(exe), set())
         unsupported = flagmod.unsupported(self.values.as_dict(), available, ninfer.SPECS)
         if unsupported:
             problems.append("This build does not list: " + ", ".join(s.cli for s in unsupported[:6]))
-        if artifact and artifact.exists() and self.gpus:
-            if artifact.stat().st_size > self.gpus[0].free_mb * 1024 * 1024:
-                problems.append(f"Artifact is {scanner.human_size(artifact.stat().st_size)} but only "
+        if artifact and not self.server_running and self.gpus:
+            try:
+                art_size = artifact.stat().st_size
+            except OSError:
+                art_size = 0
+            if art_size > self.gpus[0].free_mb * 1024 * 1024:
+                problems.append(f"Artifact is {scanner.human_size(art_size)} but only "
                                 f"{self.gpus[0].free_mb / 1024:.1f} GB VRAM is free.")
         self.artifact_hint.setText(str(artifact) if artifact else "")
         self.warnings.setText("  ⚠  " + "\n  ⚠  ".join(problems) if problems else "")

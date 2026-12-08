@@ -116,7 +116,10 @@ def engine_arg(cfg: dict, flag: str) -> str:
         value = model.get(flag.lstrip("-"))
         return "" if value is None else str(value)
     args = [str(a) for a in cfg.get("args") or []]
-    return args[args.index(flag) + 1] if flag in args[:-1] else ""
+    if flag in args[:-1]:
+        nxt = args[args.index(flag) + 1]
+        return "" if nxt.startswith("-") else nxt
+    return ""
 
 
 def build_argv(folder: str | Path, config: str | Path, port: int) -> list[str]:

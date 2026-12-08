@@ -117,7 +117,7 @@ def quant_label(stem: str) -> str:
 
 def _collect_gguf(folder: Path) -> list[GgufFile]:
     """All .gguf in one folder, with shard sets collapsed into a single entry."""
-    shard_groups: dict[str, list[tuple[int, Path, int]]] = {}
+    shard_groups: dict[tuple[str, int], list[tuple[int, Path, int]]] = {}
     singles: list[GgufFile] = []
 
     try:
@@ -138,15 +138,15 @@ def _collect_gguf(folder: Path) -> list[GgufFile]:
             continue
         shard = SHARD_RE.match(path.stem)
         if shard:
-            shard_groups.setdefault(shard.group("stem"), []).append(
-                (int(shard.group("index")), path, size)
-            )
+            shard_groups.setdefault(
+                (shard.group("stem"), int(shard.group("total"))), []
+            ).append((int(shard.group("index")), path, size))
         else:
             singles.append(GgufFile(path=path, role=classify(path.stem), size=size,
                                     label=quant_label(path.stem)))
 
-    for stem, parts in shard_groups.items():
-        parts.sort()
+    for (stem, _total), parts in shard_groups.items():
+        parts.sort(key=lambda p: p[0])
         first = parts[0][1]
         singles.append(GgufFile(
             path=first,
@@ -174,10 +174,19 @@ def _repo_identity(folder: Path, root: Path | None) -> tuple[str, str]:
 
 
 def _walk(root: Path, max_depth: int = MAX_DEPTH):
-    """Yield directories under root, depth-limited, skipping dot/system folders."""
+    """Yield directories under root, depth-limited, skipping dot/system folders.
+
+    Follows NTFS directory junctions and directory symlinks while tracking visited
+    real paths to prevent cycles. Yielded paths remain anchored under `root`.
+    """
     # The root is used as given, not resolved: resolving a junction, symlink or mapped drive
     # would yield folders that are no longer "under" the root the caller knows, losing each
     # model's owner and showing paths the user never typed.
+    visited: set[str] = set()
+    try:
+        visited.add(os.path.realpath(root).lower())
+    except OSError:
+        pass
     stack = [(root, 0)]
     while stack:
         folder, depth = stack.pop()
@@ -186,8 +195,18 @@ def _walk(root: Path, max_depth: int = MAX_DEPTH):
             continue
         try:
             for entry in os.scandir(folder):
-                if entry.is_dir(follow_symlinks=False) and not entry.name.startswith((".", "$")):
-                    stack.append((Path(entry.path), depth + 1))
+                if entry.name.startswith((".", "$")):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                    real = os.path.realpath(entry.path).lower()
+                except OSError:
+                    continue
+                if real in visited:
+                    continue
+                visited.add(real)
+                stack.append((Path(entry.path), depth + 1))
         except OSError:
             continue
 
@@ -225,24 +244,35 @@ def scan_root(root: str | Path) -> list[ModelRepo]:
 
 def scan(roots: list[str] | list[Path], extra_files: list[str] | list[Path] | None = None) -> list[ModelRepo]:
     found: dict[str, ModelRepo] = {}
+    scanned_paths: set[str] = set()
     for root in roots:
         for repo in scan_root(root):
             found[repo.key] = repo
+            for q in repo.quants:
+                scanned_paths.add(str(q.path).lower())
 
     for raw in (extra_files or []):
         path = Path(raw)
         if not path.is_file():
             continue
+        if str(path).lower() in scanned_paths:
+            continue  # already discovered under a root folder
         siblings = _collect_gguf(path.parent)
         companions: dict[str, list[GgufFile]] = {}
+        matched_quant: GgufFile | None = None
         for f in siblings:
             if f.role != ROLE_MODEL:
                 companions.setdefault(f.role, []).append(f)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = 0
-        quant = GgufFile(path=path, role=ROLE_MODEL, size=size, label=quant_label(path.stem))
+            elif str(f.path).lower() == str(path).lower():
+                matched_quant = f
+        if matched_quant is not None:
+            quant = matched_quant
+        else:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            quant = GgufFile(path=path, role=ROLE_MODEL, size=size, label=quant_label(path.stem))
         repo = ModelRepo(folder=path.parent, owner="", name=path.stem, root=None,
                          quants=[quant], companions=companions, pinned=True)
         found[repo.key] = repo

@@ -6,6 +6,7 @@ second Strata build keeps its own beside it). Each runs from the install its `cw
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPla
 from core import flags as flagmod
 from core import runtime, strata
 
-from .widgets import Card, Combo, FlagValues, build_control, set_plain_text
+from .widgets import Card, Combo, FlagValues, build_control, run_async, set_plain_text
 
 PORT_SPEC = flagmod.FlagSpec(
     "port", "--port", flagmod.KIND_INT, "Port", "Server", default=strata.DEFAULT_PORT,
@@ -32,6 +33,13 @@ class StrataPage(QScrollArea):
         super().__init__(parent)
         self.store = store
         self.server_running = False
+        self.reserved_ports: dict[int, str] = {
+            8080: "the llama.cpp router",
+            8082: "NInfer",
+            8090: "Switchboard's control API",
+        }
+        self._port_probe_cache: tuple[int, float, bool] = (0, 0.0, False)
+        self._cfg_cache: tuple[str, int, dict] = ("", 0, {})
         saved = self._settings()
         self.values = FlagValues({"port": int(saved.get("port") or strata.DEFAULT_PORT)}, self,
                                  specs_by_key={"port": PORT_SPEC})
@@ -166,16 +174,18 @@ class StrataPage(QScrollArea):
         if not path:
             return
         path = str(Path(path)).replace("/", "\\")
-        if not any(p.lower() == path.lower() for p in self._added()):
-            self._save(extra_configs=self._added() + [path])
-        self._save(config=path)
-        self.reload_configs()
+        with self.store.batch():
+            if not any(p.lower() == path.lower() for p in self._added()):
+                self._save(extra_configs=self._added() + [path])
+            self._save(config=path)
+            self.reload_configs()
 
     def _remove_config(self) -> None:
         config = self.config()
         if config:
-            self._save(extra_configs=[p for p in self._added() if p.lower() != str(config).lower()])
-            self.reload_configs()
+            with self.store.batch():
+                self._save(extra_configs=[p for p in self._added() if p.lower() != str(config).lower()])
+                self.reload_configs()
 
     def reload_configs(self) -> None:
         wanted = self._settings().get("config", "")
@@ -194,8 +204,11 @@ class StrataPage(QScrollArea):
         index = self.config_combo.findData(wanted)
         self.config_combo.setCurrentIndex(index if index >= 0 else 0)
         self.config_combo.blockSignals(False)
-        strata.publish_configs(found)
+        run_async(strata.publish_configs, self._on_configs_published, None, list(found))
         self._on_config_changed()
+
+    def _on_configs_published(self, _res: object) -> None:
+        pass
 
     def select_config(self, wanted: str) -> bool:
         """Select a config by full path or file name. Rescans once, for a newly written one."""
@@ -239,12 +252,26 @@ class StrataPage(QScrollArea):
         return ("& " + flagmod.format_command(argv, multiline=True)) if multiline \
             else flagmod.format_command(argv)
 
+    def _cached_config(self, config: Path | None) -> dict:
+        if not config:
+            return {}
+        key = str(config)
+        try:
+            mtime = config.stat().st_mtime_ns
+        except OSError:
+            return {}
+        if self._cfg_cache[0] == key and self._cfg_cache[1] == mtime:
+            return self._cfg_cache[2]
+        cfg = strata.read_config(config)
+        self._cfg_cache = (key, mtime, cfg)
+        return cfg
+
     def update_preview(self) -> None:
         argv = self.argv()
         set_plain_text(self.command_view, self.command_text(True) if argv
                        else "Pick the Strata folder and a config.")
         config = self.config()
-        cfg = strata.read_config(config) if config else {}
+        cfg = self._cached_config(config)
         ctx, kv = strata.engine_arg(cfg, "--max-context"), strata.engine_arg(cfg, "--kv")
         bits = [b for b in (
             strata.model_name(cfg),
@@ -261,16 +288,25 @@ class StrataPage(QScrollArea):
         else:
             if not strata.python_path(folder).is_file():
                 problems.append(f"{strata.VENV_PYTHON} not found in {folder}.")
-            if not strata.server_path(folder).is_file():
+            if strata.basalt_model(cfg) is not None:
+                if not (Path(folder) / strata.BASALT_BIN).is_file():
+                    problems.append(f"{strata.BASALT_BIN} not found in {folder}.")
+            elif not strata.server_path(folder).is_file():
                 problems.append(f"{strata.SERVER_SCRIPT} not found in {folder}.")
         if config and not cfg:
             problems.append(f"{config.name} could not be read as JSON.")
         port = self.port()
-        if port in (8080, 8082, 8090):
-            owner = {8080: "the llama.cpp router", 8082: "NInfer",
-                     8090: "Switchboard's control API"}[port]
-            problems.append(f"Port {port} is {owner}'s.")
-        elif not self.server_running and runtime.port_in_use(port):
-            problems.append(f"Port {port} is already in use - is Strata already running from its own script?")
+        if port in self.reserved_ports:
+            problems.append(f"Port {port} is {self.reserved_ports[port]}'s.")
+        elif not self.server_running:
+            cached_port, cached_at, cached_busy = self._port_probe_cache
+            now = time.monotonic()
+            if cached_port == port and (now - cached_at) < 1.5:
+                busy = cached_busy
+            else:
+                busy = runtime.port_in_use(port)
+                self._port_probe_cache = (port, now, busy)
+            if busy:
+                problems.append(f"Port {port} is already in use - is Strata already running from its own script?")
         self.warnings.setText("  ⚠  " + "\n  ⚠  ".join(problems) if problems else "")
         self.warnings.setVisible(bool(problems))
